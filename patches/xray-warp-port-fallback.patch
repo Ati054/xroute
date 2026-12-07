@@ -1,0 +1,193 @@
+--- a/proxy/masque/client.go
++++ b/proxy/masque/client.go
+@@ -7,6 +7,7 @@
+ 	"net/netip"
+ 	"slices"
+ 	"sync"
++	"syscall"
+ 	"time"
+ 
+ 	"golang.zx2c4.com/wireguard/tun"
+@@ -33,12 +34,15 @@
+ const (
+ 	establishTimeout = 10 * time.Second
+ 	retryInterval    = time.Second
++	warpFastTimeout  = 3 * time.Second
++	warpAltTimeout   = 4 * time.Second
+ )
+ 
+ type Client struct {
+-	server        *protocol.ServerSpec
+-	policyManager policy.Manager
+-	remoteDNS     []netip.Addr
++	server           *protocol.ServerSpec
++	policyManager    policy.Manager
++	remoteDNS        []netip.Addr
++	warpPortFallback bool
+ 
+ 	ctx    context.Context
+ 	cancel context.CancelFunc
+@@ -63,7 +67,8 @@
+ 	if !ok {
+ 		return nil, errors.New("not masque transport")
+ 	}
+-	if tls.ConfigFromStreamSettings(streamSettings) == nil {
++	tlsConfig := tls.ConfigFromStreamSettings(streamSettings)
++	if tlsConfig == nil {
+ 		return nil, errors.New(`MASQUE requires "security": "tls"`)
+ 	}
+ 	if config.Server == nil {
+@@ -91,7 +96,10 @@
+ 		server:        server,
+ 		policyManager: p,
+ 		remoteDNS:     remoteDNS,
+-		tunnels:       make(map[*tunnel]struct{}),
++		warpPortFallback: transportConfig.Warp != nil && transportConfig.Host == "cloudflareaccess.com" &&
++			tlsConfig.ServerName == "consumer-masque.cloudflareclient.com" && slices.Contains(tlsConfig.NextProtocol, "h3") &&
++			server.Destination.Port == 443 && streamSettings.FinalMask == nil,
++		tunnels: make(map[*tunnel]struct{}),
+ 	}
+ 	xmuxConfig := transportConfig.Xmux
+ 	if xmuxConfig == nil {
+@@ -252,10 +260,14 @@
+ }
+ 
+ func (c *Client) establish(ctx context.Context, dialer internet.Dialer) (*tunnel, error) {
+-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), establishTimeout)
++	timeout := establishTimeout
++	if c.warpPortFallback {
++		timeout += warpFastTimeout + warpAltTimeout
++	}
++	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), timeout)
+ 	defer cancel()
+ 	defer context.AfterFunc(c.ctx, cancel)()
+-	conn, err := dialer.Dial(ctx, c.server.Destination)
++	conn, err := c.dialServer(ctx, dialer.Dial)
+ 	if err != nil {
+ 		return nil, err
+ 	}
+@@ -271,6 +283,38 @@
+ 	}
+ 	errors.LogInfo(ctx, "MASQUE: tunnel established from ", mconn.LocalAddrs())
+ 	return t, nil
++}
++
++// Keep the alternate port limited to the Cloudflare consumer WARP profile.
++// Authentication and certificate failures must be returned to the caller.
++func (c *Client) dialServer(ctx context.Context, dial func(context.Context, net.Destination) (stat.Connection, error)) (stat.Connection, error) {
++	destination := c.server.Destination
++	if !c.warpPortFallback {
++		return dial(ctx, destination)
++	}
++	dialWithTimeout := func(dest net.Destination, timeout time.Duration) (stat.Connection, error) {
++		attempt, cancel := context.WithTimeout(ctx, timeout)
++		defer cancel()
++		return dial(attempt, dest)
++	}
++	conn, err := dialWithTimeout(destination, warpFastTimeout)
++	if ctx.Err() != nil || !warpNetworkFailure(err) {
++		return conn, err
++	}
++	alternate := destination
++	alternate.Port = 8443
++	conn, err = dialWithTimeout(alternate, warpAltTimeout)
++	if ctx.Err() != nil || !warpNetworkFailure(err) {
++		return conn, err
++	}
++	// Give a slow primary endpoint its original budget if the alternate fails.
++	return dialWithTimeout(destination, establishTimeout)
++}
++
++func warpNetworkFailure(err error) bool {
++	var timeout interface{ Timeout() bool }
++	return go_errors.Is(err, context.DeadlineExceeded) || go_errors.Is(err, syscall.ECONNREFUSED) ||
++		(go_errors.As(err, &timeout) && timeout.Timeout())
+ }
+ 
+ func (c *Client) Close() error {
+--- /dev/null
++++ b/proxy/masque/warp_port_test.go
+@@ -0,0 +1,83 @@
++package masque
++
++import (
++	"context"
++	"errors"
++	"slices"
++	"syscall"
++	"testing"
++	"testing/synctest"
++	"time"
++
++	"github.com/xtls/xray-core/common/net"
++	"github.com/xtls/xray-core/common/protocol"
++	"github.com/xtls/xray-core/transport/internet/stat"
++)
++
++type warpTimeout struct{ error }
++
++func (warpTimeout) Timeout() bool { return true }
++
++func TestConsumerWarpPortFallback(t *testing.T) {
++	authError := errors.New("test authentication error")
++	for _, tt := range []struct {
++		name     string
++		enabled  bool
++		cancel   bool
++		firstErr error
++		want     []net.Port
++	}{
++		{"primary works", true, false, nil, []net.Port{443}},
++		{"timeout", true, false, warpTimeout{errors.New("test timeout")}, []net.Port{443, 8443}},
++		{"refused", true, false, syscall.ECONNREFUSED, []net.Port{443, 8443}},
++		{"authentication", true, false, authError, []net.Port{443}},
++		{"not a consumer profile", false, false, syscall.ECONNREFUSED, []net.Port{443}},
++		{"shutdown", true, true, syscall.ECONNREFUSED, []net.Port{443}},
++	} {
++		t.Run(tt.name, func(t *testing.T) {
++			ctx, cancel := context.WithCancel(context.Background())
++			defer cancel()
++			c := Client{server: &protocol.ServerSpec{Destination: net.UDPDestination(net.LocalHostIP, 443)}, warpPortFallback: tt.enabled}
++			var attempts []net.Port
++			dial := func(_ context.Context, dest net.Destination) (stat.Connection, error) {
++				attempts = append(attempts, dest.Port)
++				if tt.cancel {
++					cancel()
++				}
++				if len(attempts) == 1 {
++					return nil, tt.firstErr
++				}
++				return nil, nil
++			}
++			_, err := c.dialServer(ctx, dial)
++			if !slices.Equal(attempts, tt.want) || (err == nil) != (tt.firstErr == nil || len(tt.want) == 2) {
++				t.Fatalf("attempts=%v, error=%v", attempts, err)
++			}
++		})
++	}
++}
++
++func TestConsumerWarpPortFallbackSlowPrimary(t *testing.T) {
++	synctest.Test(t, func(t *testing.T) {
++		ctx, cancel := context.WithTimeout(context.Background(), establishTimeout+warpFastTimeout+warpAltTimeout)
++		defer cancel()
++		c := Client{server: &protocol.ServerSpec{Destination: net.UDPDestination(net.LocalHostIP, 443)}, warpPortFallback: true}
++		var attempts []net.Port
++		dial := func(attempt context.Context, dest net.Destination) (stat.Connection, error) {
++			attempts = append(attempts, dest.Port)
++			if dest.Port == 8443 {
++				return nil, syscall.ECONNREFUSED
++			}
++			select {
++			case <-attempt.Done():
++				return nil, attempt.Err()
++			case <-time.After(4 * time.Second):
++				return nil, nil
++			}
++		}
++		_, err := c.dialServer(ctx, dial)
++		if err != nil || !slices.Equal(attempts, []net.Port{443, 8443, 443}) {
++			t.Fatalf("attempts=%v, error=%v", attempts, err)
++		}
++	})
++}
