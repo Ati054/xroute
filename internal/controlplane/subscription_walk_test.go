@@ -104,6 +104,51 @@ func TestSubscriptionWalkRejectsMalformedTailBeforeCallbacks(t *testing.T) {
 	}
 }
 
+func TestSubscriptionWalkBase64XrayJSON(t *testing.T) {
+	const profile = `{"remarks":"Node 例","outbounds":[{"protocol":"vless","settings":{"address":"edge.example.test","port":443,"id":"2f1c08fc-3f43-4e95-8f57-f8bded750a1a"},"streamSettings":{"network":"tcp","finalmask":{"tcp":[{"type":"fragment","settings":{"packets":"tlshello","length":"20-32","delay":"1-2"}}]}}}]}`
+	for _, profileBody := range []string{profile, "[" + profile + "]"} {
+		var want []map[string]any
+		expected, err := walkProxySubscription(context.Background(), []byte(profileBody), subscriptionWalkTestOptions(), func(node map[string]any) error {
+			want = append(want, node)
+			return nil
+		})
+		if err != nil || len(want) != 1 {
+			t.Fatalf("plain Xray fixture: %v", err)
+		}
+		for _, encoding := range []*base64.Encoding{base64.StdEncoding, base64.RawStdEncoding, base64.URLEncoding, base64.RawURLEncoding} {
+			// Leading whitespace crosses decoder reads. Preserve the BOM handling
+			// and node identities of the equivalent plain JSON document.
+			wrapped := encoding.EncodeToString([]byte(strings.Repeat(" ", 5000) + "\uFEFF\n" + profileBody + "\r\n"))
+			wrapped = wrapped[:29] + " \r\n" + wrapped[29:]
+			var got []map[string]any
+			stats, err := walkProxySubscription(context.Background(), []byte(wrapped), subscriptionWalkTestOptions(), func(node map[string]any) error {
+				got = append(got, node)
+				return nil
+			})
+			if err != nil || !reflect.DeepEqual(got, want) || stats != expected {
+				t.Fatalf("wrapped Xray differs from plain JSON: stats=%+v err=%v", stats, err)
+			}
+		}
+	}
+	for _, tc := range []struct {
+		text string
+		code string
+	}{
+		{"[" + profile + "," + profile + "]", "too_many_nodes"},
+		{profile + " extra", "invalid_content"},
+	} {
+		options := subscriptionWalkTestOptions()
+		options.MaxNodes = 1
+		wrapped := base64.StdEncoding.EncodeToString([]byte(tc.text))
+		calls := 0
+		_, err := walkProxySubscription(context.Background(), []byte(wrapped), options, func(map[string]any) error { calls++; return nil })
+		var failure *subscriptionParseError
+		if !errors.As(err, &failure) || failure.code != tc.code || calls != 0 {
+			t.Fatalf("wrapped Xray accepted partial result: calls=%d err=%v", calls, err)
+		}
+	}
+}
+
 func TestSubscriptionWalkQuotaCountsInvalidSupportedLinesLikeLegacy(t *testing.T) {
 	body := []byte("vless://bad@invalid.example.test:443\rhy2://password@one.example.test:443")
 	options := subscriptionWalkTestOptions()

@@ -128,7 +128,12 @@ func upgradeStartupNginxSubscriptionRefresh(config string) string {
 		log.Printf("startup Nginx subscription refresh timeout warning: %v; use Check and Apply to regenerate managed configuration", err)
 		return config
 	}
-	return updated
+	withImport, err := runtimeconfig.UpgradeNginxSubscriptionImport(updated)
+	if err != nil {
+		log.Printf("startup Nginx subscription import warning: %v; use Check and Apply to regenerate managed configuration", err)
+		return updated
+	}
+	return withImport
 }
 
 func upgradeStartupNginxRecoveryUpload(config string) string {

@@ -31,7 +31,7 @@ test("release toolchains agree and shared-core compression is pinned", async () 
   assert.equal(pins[0][2], pins[1][2]);
   assert.ok(moduleSource.includes("toolchain go" + pins[0][1]));
   const ci = [...workflow.matchAll(/go-version: '(\d+\.\d+\.\d+)'/g)];
-  assert.equal(ci.length, 2);
+  assert.equal(ci.length, 3);
   for (const pin of ci) assert.equal(pin[1], pins[0][1]);
   for (const minimum of [
     "github.com/klauspost/compress@v1.20.2",

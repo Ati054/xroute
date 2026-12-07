@@ -15,6 +15,8 @@ func TestSubscriptionRefreshRequestDeadlineScope(t *testing.T) {
 		want         bool
 	}{
 		{http.MethodPost, apiPrefix + "/subscriptions/provider/refresh", true},
+		{http.MethodPut, apiPrefix + "/subscriptions/provider/refresh", true},
+		{http.MethodPut, apiPrefix + "/subscriptions/provider/extra/refresh", false},
 		{http.MethodGet, apiPrefix + "/subscriptions/provider/refresh", false},
 		{http.MethodPost, apiPrefix + "/subscriptions/provider", false},
 		{http.MethodPost, apiPrefix + "/remote-users/provider/refresh", false},
@@ -55,7 +57,7 @@ func TestNativeSubscriptionRefreshCommitsSecretsAndReturnsPublicMetadata(t *test
 		t.Fatalf("subscription create failed: %d %s", created.Code, created.Body.String())
 	}
 	const uuid = "2f1c08fc-3f43-4e95-8f57-f8bded750a1a"
-	body := []byte("vless://" + uuid + "@de.example.test:443?security=reality&sni=de.example.test&pbk=public&type=xhttp&mode=packet-up#DE%20Berlin")
+	body := []byte("vless://" + uuid + "@de.example.test:443?security=reality&sni=de.example.test&pbk=3p7bfXt9wbTTW2HC7OQ1Nz-DQ8hbeGdNrfx-FG-IK08&type=xhttp&mode=packet-up#DE%20Berlin")
 	server.fetchSubscription = func(context.Context, string, int) ([]byte, http.Header, error) {
 		return body, http.Header{"Subscription-Userinfo": []string{"upload=10; download=20; total=100; expire=1893456000"}}, nil
 	}

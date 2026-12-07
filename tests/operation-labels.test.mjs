@@ -2,6 +2,32 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { operationLabel, operationOutcomeTone } from "../app/operation-labels.ts";
 import { projectRootFromContainer } from "../app/storage-root.ts";
+import { subscriptionAuditDetail, subscriptionSkipDetail } from "../app/subscription-diagnostics.ts";
+
+test("subscription history displays verified counters and safe provider failures", () => {
+  const detail = (details, locale = "en") => subscriptionAuditDetail({ action: "subscriptions.refresh", details }, locale);
+  assert.equal(detail({ nodes: 7, skipped_nodes: 2, invalid_xray_reality: 1 }), "Nodes imported: 7 · Nodes skipped: 2 · Invalid REALITY settings: 1");
+  assert.equal(detail({ nodes: 0 }), "Nodes imported: 0");
+  for (const locale of ["ru", "en", "fa", "zh-Hans", "zh-Hant"]) {
+    const translated = detail({ error_code: "invalid_xray_reality" }, locale);
+    assert.match(translated, /\(invalid_xray_reality\)$/);
+    if (locale !== "ru") assert.doesNotMatch(translated, /[А-Яа-я]/);
+  }
+  assert.match(detail({ error_code: "upstream_http_403" }), /\(upstream_http_403\)$/);
+  assert.match(detail({ error_type: "source_changed" }), /\(source_changed\)$/);
+  assert.equal(detail({ error_code: "upstream_http_403?token=private", message: "private", nodes: "private", invalid_xray_reality: -1 }), "");
+  assert.equal(detail({ error_code: "constructor" }), "");
+  assert.equal(subscriptionAuditDetail({ action: "apply", details: { nodes: 12 } }, "en"), "");
+});
+
+test("subscription diagnostics show overlapping reasons without displaying source content", () => {
+  const details = { skipped_nodes: 3, invalid_xray_reality: 1, skip_reasons: {
+    reality_key: 1, reality_short_id: 1, unsupported_transport: 1, outbound_dependency: 1, unknown: "private",
+  } };
+  assert.equal(subscriptionSkipDetail(details, "en"), "Nodes skipped: 3 · Invalid REALITY key: 1 · Invalid REALITY shortId: 1 · Unsupported transport: 1 · Requires another proxy node: 1");
+  for (const locale of ["fa", "zh-Hans", "zh-Hant"]) assert.doesNotMatch(subscriptionSkipDetail(details, locale), /[А-Яа-я]|private/);
+  assert.equal(subscriptionSkipDetail({ skipped_nodes: 0, skip_reasons: { reality_key: "private", unsupported_transport: -1 } }, "en"), "");
+});
 
 test("successful Apply outcomes stay successful and known audit codes are localized", () => {
   for (const status of ["applied", "ok", "completed", "healthy"]) assert.equal(operationOutcomeTone(status), "ok");

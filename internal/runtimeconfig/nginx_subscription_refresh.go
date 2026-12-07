@@ -7,6 +7,7 @@ import (
 )
 
 const nginxSubscriptionRefreshPattern = "^/api/v1/subscriptions/[^/]+/refresh$"
+const nginxSubscriptionImportPath = "/api/v1/subscriptions/import"
 
 type nginxRefreshDirective struct {
 	words      []string
@@ -19,10 +20,20 @@ type nginxRefreshBlock struct {
 }
 
 // UpgradeNginxSubscriptionRefreshTimeout gives only the authenticated refresh
-// endpoint a 180s response budget. It copies the saved generic API policy rather
+// endpoint an 8 MiB upload limit and a 180s response budget. It copies the saved generic API policy rather
 // than regenerating listeners or injecting the bootstrap appliance bearer.
 // Ambiguous/custom routing is left unchanged with a content-free error.
 func UpgradeNginxSubscriptionRefreshTimeout(config string) (string, error) {
+	return upgradeNginxSubscriptionLocation(config, "~", nginxSubscriptionRefreshPattern, "8m")
+}
+
+// UpgradeNginxSubscriptionImport copies the management policy and allows room
+// for the 8 MiB file and multipart metadata on first import.
+func UpgradeNginxSubscriptionImport(config string) (string, error) {
+	return upgradeNginxSubscriptionLocation(config, "=", nginxSubscriptionImportPath, "9m")
+}
+
+func upgradeNginxSubscriptionLocation(config, modifier, endpoint, bodyLimit string) (string, error) {
 	blocks, err := nginxRefreshBlocks(config)
 	if err != nil {
 		return config, err
@@ -44,17 +55,21 @@ func UpgradeNginxSubscriptionRefreshTimeout(config string) (string, error) {
 			api = index
 			continue
 		}
-		if len(words) == 3 && (words[1] == "~" || words[1] == "~*") {
-			if words[1] == "~" && words[2] == nginxSubscriptionRefreshPattern {
+		if len(words) == 3 {
+			if words[1] == modifier && words[2] == endpoint {
 				if refresh >= 0 {
-					return config, errors.New("cannot upgrade duplicate Nginx refresh locations")
+					return config, errors.New("cannot upgrade duplicate Nginx subscription locations")
 				}
 				refresh = index
 				continue
 			}
+			if words[1] == "=" && words[2] == nginxSubscriptionImportPath ||
+				words[1] == "~" && words[2] == nginxSubscriptionRefreshPattern {
+				continue
+			}
 			// Other managed regexes are disjoint. Unknown regex precedence or
 			// guards must not be silently superseded by a new API location.
-			if words[2] != "^/api/v1/drafts/(apply|rollback)$" {
+			if (words[1] == "~" || words[1] == "~*") && words[2] != "^/api/v1/drafts/(apply|rollback)$" {
 				return config, errors.New("cannot upgrade custom Nginx API regex precedence")
 			}
 		}
@@ -71,8 +86,10 @@ func UpgradeNginxSubscriptionRefreshTimeout(config string) (string, error) {
 		selected = refresh
 	}
 	block := blocks[selected]
-	upstream, authorization, timeouts := 0, 0, 0
-	var timeout nginxRefreshDirective
+	upstream, authorization := 0, 0
+	managed := map[string]string{"proxy_read_timeout": "180s", "client_max_body_size": bodyLimit}
+	found := make(map[string]bool)
+	var updates []nginxRefreshDirective
 	for _, directive := range block.directives {
 		words := directive.words
 		switch words[0] {
@@ -89,33 +106,36 @@ func UpgradeNginxSubscriptionRefreshTimeout(config string) (string, error) {
 				}
 				authorization++
 			}
-		case "proxy_read_timeout":
-			timeouts++
-			timeout = directive
+		default:
+			if expected := managed[words[0]]; expected != "" {
+				if len(words) != 2 || found[words[0]] {
+					return config, errors.New("cannot upgrade ambiguous Nginx refresh limits")
+				}
+				found[words[0]] = true
+				if words[1] != expected {
+					updates = append(updates, directive)
+				}
+			}
 		}
 	}
-	if upstream != 1 || authorization != 1 || timeouts > 1 {
+	if upstream != 1 || authorization != 1 {
 		return config, errors.New("cannot verify Nginx API refresh policy")
 	}
-	if refresh >= 0 {
-		if timeouts == 1 {
-			if len(timeout.words) != 2 {
-				return config, errors.New("cannot upgrade Nginx refresh timeout")
-			}
-			if timeout.words[1] == "180s" {
-				return config, nil
-			}
-			return config[:timeout.start] + "proxy_read_timeout 180s;" + config[timeout.end:], nil
-		}
-		return config[:block.body] + "\n            proxy_read_timeout 180s;" + config[block.body:], nil
-	}
 	body := config[block.body : block.end-1]
-	if timeouts == 1 {
-		body = config[block.body:timeout.start] + "proxy_read_timeout 180s;" + config[timeout.end:block.end-1]
-	} else {
-		body = "\n            proxy_read_timeout 180s;" + body
+	for index := len(updates) - 1; index >= 0; index-- {
+		directive := updates[index]
+		name := directive.words[0]
+		body = body[:directive.start-block.body] + name + " " + managed[name] + ";" + body[directive.end-block.body:]
 	}
-	location := "location ~ " + nginxSubscriptionRefreshPattern + " {" + body + "}\n\n        "
+	for _, name := range []string{"proxy_read_timeout", "client_max_body_size"} {
+		if !found[name] {
+			body = "\n            " + name + " " + managed[name] + ";" + body
+		}
+	}
+	if refresh >= 0 {
+		return config[:block.body] + body + config[block.end-1:], nil
+	}
+	location := "location " + modifier + " " + endpoint + " {" + body + "}\n\n        "
 	return config[:block.start] + location + config[block.start:], nil
 }
 

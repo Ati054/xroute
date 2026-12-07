@@ -1,11 +1,23 @@
 "use client";
 
-import { GatewayApiError, JsonObject, createCollectionItem, deleteCollectionItem, getSubscriptionNodes, getSubscriptionUrl, probeTlsEndpoint, refreshSubscription, revealTransportHttpPath, updateCollectionItem } from "../api-client";
+import { GatewayApiError, JsonObject, createCollectionItem, deleteCollectionItem, getSubscriptionNodes, getSubscriptionUrl, importSubscription, probeTlsEndpoint, refreshSubscription, revealTransportHttpPath, updateCollectionItem, uploadSubscriptionFile } from "../api-client";
 import { automaticCidrHint, supportsAutomaticCidr } from "../cdn-capabilities";
 import { useLanguage } from "../i18n";
+import { subscriptionSkipDetail } from "../subscription-diagnostics";
 import { cdnDeploymentAfterTLSProfileChange, cdnDeploymentForTLSInitialization, certificateCoversHostname, hostnameAfterTLSProfileChange, hostnameForTLSProfileInitialization, tlsConcreteHostnames, tlsProfileIdForHostname } from "../tls-hostnames";
 import { CDN_PROVIDERS, CLOUDFLARE_HTTPS_PORTS, ConnectionAddressContext, TRANSPORT_RECOMMENDATIONS, Toggle, asObject, asObjectList, asOptionalPositiveText, asStringList, asText, cdnDeploymentScopeNote, cdnDeploymentsForTransport, cdnOriginNameNote, entityIdFromName, errorMessage, expiryText, formatBytes, generateOriginHeaderSecret, isErrorMessage, itemName, prefixedErrorMessage, subscriptionCdnProviderNote, tlsProfileName, transportChangeLead, transportKindLabel } from "./shared";
 import { FormEvent, useContext, useEffect, useRef, useState } from "react";
+
+function isServerLink(value: string): boolean {
+  const link = value.trim();
+  if (/^(?:vless|hysteria2|hy2|vmess|trojan|ss|http|socks|socks5|wireguard):\/\//i.test(link)) return true;
+  try {
+    const url = new URL(link);
+    return url.protocol === "https:" && Boolean(url.username || url.password);
+  } catch {
+    return false;
+  }
+}
 
 export function ConnectionDialog({
   kind,
@@ -69,6 +81,8 @@ export function ConnectionDialog({
   const [workingSubscriptionId, setWorkingSubscriptionId] = useState(
     subscriptionId ?? "",
   );
+  const pendingServerId = useRef("");
+  const pendingImportId = useRef("");
   const [subscriptionNodes, setSubscriptionNodes] = useState<JsonObject[]>([]);
   const [discoveryReady, setDiscoveryReady] = useState(false);
   const [discoveryMessage, setDiscoveryMessage] = useState("");
@@ -76,10 +90,19 @@ export function ConnectionDialog({
   const [persistedSubscription, setPersistedSubscription] = useState<JsonObject>({});
   const [subscriptionUrl, setSubscriptionUrl] = useState("");
   const [subscriptionUrlBusy, setSubscriptionUrlBusy] = useState(false);
+  const [fileSubscription, setFileSubscription] = useState(() =>
+    asObjectList(config.subscriptions).some((item) => item.id === subscriptionId && item.source_kind === "file"),
+  );
+  const [serverSource, setServerSource] = useState(() =>
+    asObjectList(config.subscriptions).some((item) => item.id === subscriptionId && item.source_kind === "server"),
+  );
+  const localImport = fileSubscription || serverSource;
+  const importServer = serverSource || (!workingSubscriptionId && !fileSubscription && isServerLink(subscriptionUrl));
+  const [subscriptionFile, setSubscriptionFile] = useState<File | null>(null);
+  const subscriptionFileInput = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
-    if (kind !== "subscription" || !subscriptionId) {
-      setSubscriptionUrl("");
+    if (kind !== "subscription" || !subscriptionId || localImport) {
       setSubscriptionUrlBusy(false);
       return;
     }
@@ -100,7 +123,23 @@ export function ConnectionDialog({
     return () => {
       active = false;
     };
-  }, [kind, subscriptionId, tr]);
+  }, [kind, subscriptionId, localImport, tr]);
+
+  useEffect(() => {
+    if (kind !== "subscription" || !subscriptionId || !localImport) return;
+    let active = true;
+    getSubscriptionNodes<JsonObject>(subscriptionId)
+      .then((result) => {
+        if (!active) return;
+        const nodes = asObjectList(result.nodes);
+        setSubscriptionNodes(nodes);
+        setDiscoveryReady(nodes.length > 0);
+      })
+      .catch((error) => {
+        if (active) setSaveError(errorMessage(error));
+      });
+    return () => { active = false; };
+  }, [kind, subscriptionId, localImport]);
 
   const existingTransport =
     asObjectList(config.transports).find((item) => item.id === transportId) ?? {};
@@ -818,7 +857,7 @@ export function ConnectionDialog({
   const [refreshViaActiveOutbounds, setRefreshViaActiveOutbounds] = useState(
     existingSubscription.refresh_via_active_outbounds !== false,
   );
-  const [refreshViaIndependentReserves, setRefreshViaIndependentReserves] =
+  const [refreshViaIndependentReserves] =
     useState(existingSubscription.refresh_via_independent_reserves === true);
   const configuredRefreshMinutes = Math.max(
     1,
@@ -855,12 +894,22 @@ export function ConnectionDialog({
         tr("Идентификатор должен состоять из строчных латинских букв, цифр, точки, дефиса или подчёркивания."),
       );
     }
+    if (fileSubscription || importServer) {
+      return {
+        ...existingSubscription,
+        ...persistedSubscription,
+        id,
+        display_name: displayName,
+        source_kind: importServer ? "server" : "file",
+        enabled: data.get("enabled") === "on",
+      };
+    }
     const url = String(data.get("url") ?? "").trim();
     if (!workingSubscriptionId && !url) {
       throw new Error(tr("Введите HTTPS URL подписки."));
     }
-    if (url && !url.startsWith("https://")) {
-      throw new Error(tr("Подписка должна использовать HTTPS."));
+    if (url && !/^https:\/\//i.test(url)) {
+      throw new Error(tr("Введите HTTPS-ссылку на подписку или ссылку сервера."));
     }
     const intervalValue = Number(data.get("refresh_value") ?? 6);
     const intervalUnit = String(data.get("refresh_unit") ?? "hours");
@@ -889,7 +938,7 @@ export function ConnectionDialog({
       configuredSubscriptionReserves.length === 0
     ) {
       throw new Error(
-        tr("Добавьте хотя бы один независимый резервный VLESS или включите рабочие VPN-каналы."),
+        tr("Для обновления через VPN нужен доступный выходной узел."),
       );
     }
     return {
@@ -915,22 +964,25 @@ export function ConnectionDialog({
 
   async function persistAndDiscover(data: FormData) {
     const item = subscriptionItemFromForm(data);
-    const id = asText(item.id, "");
-    const savedItem = workingSubscriptionId
-      ? await updateCollectionItem<JsonObject>(
+    const creating = !workingSubscriptionId;
+    const id = creating ? (pendingImportId.current ||= asText(item.id, "")) : workingSubscriptionId;
+    const savedItem = creating
+      ? await importSubscription({ ...item, id })
+      : await updateCollectionItem<JsonObject>(
           "subscriptions",
-          workingSubscriptionId,
+          id,
           item,
-        )
-      : await createCollectionItem<JsonObject>("subscriptions", item);
+        );
     const persisted = asObject(savedItem.item);
     const safeItem = { ...item };
     delete safeItem.url;
     setWorkingSubscriptionId(id);
     setPersistedSubscription({ ...safeItem, ...persisted, id });
     await onSaved();
-    setDiscoveryMessage(tr("Подписка сохранена. Загружаю страны и города…"));
-    const refreshed = await refreshSubscription<JsonObject>(id);
+    await discoverSubscription(id, creating ? savedItem : await refreshSubscription<JsonObject>(id));
+  }
+
+  async function discoverSubscription(id: string, refreshed?: JsonObject) {
     const response = await getSubscriptionNodes<JsonObject>(id);
     const rows = asObjectList(response.nodes);
     const provider = asObject(response.provider);
@@ -938,10 +990,81 @@ export function ConnectionDialog({
     setSubscriptionProvider(provider);
     setDiscoveryReady(true);
     const refreshedNodeCount =
-      typeof refreshed.nodes === "number" ? refreshed.nodes : rows.length;
-    setDiscoveryMessage(
-      tr("{value1} узл. загружено. Расположения доступны в маршрутных листах.", { value1: refreshedNodeCount }),
-    );
+      typeof refreshed?.nodes === "number" ? refreshed.nodes : rows.length;
+    const message = tr("{value1} узл. загружено. Расположения доступны в маршрутных листах.", { value1: refreshedNodeCount });
+    const skipped = subscriptionSkipDetail(refreshed, locale);
+    setDiscoveryMessage(skipped ? `${message} ${skipped}` : message);
+  }
+
+  async function saveLocalImport(data: FormData) {
+    const link = subscriptionUrl.trim();
+    if (importServer && link && (!isServerLink(link) || /[\r\n]/.test(link))) {
+      throw new Error(tr("Вставьте одну поддерживаемую ссылку сервера."));
+    }
+    const upload = importServer && link ? new File([link], "server-link.txt", { type: "text/plain" }) : subscriptionFile;
+    if (!discoveryReady && !upload) {
+      throw new Error(tr(importServer ? "Вставьте одну поддерживаемую ссылку сервера." : "Выберите файл подписки."));
+    }
+    if (importServer && upload && upload.size > 64 * 1024) {
+      throw new Error(tr("Вставьте одну поддерживаемую ссылку сервера."));
+    }
+    if (upload && (upload.size === 0 || upload.size > 8 * 1024 * 1024)) {
+      throw new Error(tr("Выберите непустой файл подписки размером до 8 МиБ."));
+    }
+    const item = subscriptionItemFromForm(data);
+    const id = asText(item.id, "");
+    const creating = !workingSubscriptionId;
+    if (creating && importServer) {
+      pendingServerId.current ||= id;
+      const result = await createCollectionItem<JsonObject>("subscriptions", {
+        ...item, id: pendingServerId.current, server_link: link,
+      });
+      setWorkingSubscriptionId(pendingServerId.current);
+      setPersistedSubscription(asObject(result.item));
+      setServerSource(true);
+      setSubscriptionUrl("");
+      setSaved(true);
+      await onSaved();
+      return;
+    }
+    if (creating && upload) {
+      pendingImportId.current ||= id;
+      setDiscoveryMessage(tr("Импортирую файл подписки…"));
+      try {
+        const result = await importSubscription({ ...item, id: pendingImportId.current }, upload);
+        setWorkingSubscriptionId(pendingImportId.current);
+        setPersistedSubscription(asObject(result.item));
+        setSubscriptionFile(null);
+        if (subscriptionFileInput.current) subscriptionFileInput.current.value = "";
+        await onSaved();
+        await discoverSubscription(pendingImportId.current, result);
+      } catch (error) {
+        setDiscoveryMessage("");
+        throw error;
+      }
+      return;
+    }
+    const result = await updateCollectionItem<JsonObject>("subscriptions", id, item);
+    setWorkingSubscriptionId(id);
+    setPersistedSubscription(asObject(result.item));
+    if (importServer) setServerSource(true);
+    if (upload) {
+      setDiscoveryMessage(tr(importServer ? "Добавляю сервер…" : "Импортирую файл подписки…"));
+      let imported: JsonObject;
+      try {
+        imported = await uploadSubscriptionFile(id, asText(asObject(result.item).file_source_id, ""), upload);
+      } catch (error) {
+        setDiscoveryMessage("");
+        throw error;
+      }
+      if (importServer) setSubscriptionUrl("");
+      else setSubscriptionFile(null);
+      if (subscriptionFileInput.current) subscriptionFileInput.current.value = "";
+      await discoverSubscription(id, imported);
+    } else {
+      setSaved(true);
+    }
+    await onSaved();
   }
 
   async function submit(event: FormEvent<HTMLFormElement>) {
@@ -976,7 +1099,9 @@ export function ConnectionDialog({
     const data = new FormData(submittedForm);
     try {
       if (kind === "subscription") {
-        if (!discoveryReady) {
+        if (fileSubscription || importServer) {
+          await saveLocalImport(data);
+        } else if (!discoveryReady) {
           await persistAndDiscover(data);
         } else {
           const item = subscriptionItemFromForm(data);
@@ -1741,7 +1866,7 @@ export function ConnectionDialog({
             <h2 id="connection-title">{tr("Настройки сохранены")}</h2>
             <p>
               {kind === "subscription"
-                ? tr("Подписка сохранена. URL доступен авторизованному администратору в настройках.")
+                ? tr(importServer ? "Сервер доступен в маршрутных листах." : "Подписка сохранена.")
                 : tr("Секретное значение записано отдельно и не возвращается в браузер.")}{" "}
                {tr("Рабочая конфигурация изменится только после применения.")} </p>
             <button className="button button-primary" onClick={onClose}>
@@ -1754,7 +1879,7 @@ export function ConnectionDialog({
               {kind === "subscription"
                 ? editingSubscription
                   ? tr("Настроить · {value1}", { value1: itemName(existingSubscription) })
-                  : tr("Добавить подписку")
+                  : tr("Добавить источник")
                 : tr("Настроить {value1}", { value1: transportKindLabel(transportKind) })}
             </h2>
             {kind !== "subscription" ? (
@@ -1763,13 +1888,83 @@ export function ConnectionDialog({
             {kind === "subscription" ? (
               <div className="form-grid">
                 <label className="field">
-                   {tr("Имя подписки")} <input dir="auto"
+                   {tr("Название")} <input dir="auto"
                     name="display_name"
                     required
                     defaultValue={asText(existingSubscription.display_name, "")}
                     placeholder={tr("Основной провайдер")}
                   />
                 </label>
+                {editingSubscription ? (
+                  <div className="field">{tr("Источник подписки")}<strong>{tr(serverSource ? "Сервер" : fileSubscription ? "Из файла" : "По ссылке")}</strong></div>
+                ) : (
+                  <fieldset className="field subscription-source-field">
+                    <legend>{tr("Способ добавления")}</legend>
+                    <div className="subscription-choice-options">
+                      {(["url", "file"] as const).map((source) => (
+                        <label key={source}>
+                          <input
+                            type="radio"
+                            name="subscription_input"
+                            value={source}
+                            checked={fileSubscription === (source === "file")}
+                            disabled={busy}
+                            onChange={() => {
+                              setFileSubscription(source === "file");
+                              setSubscriptionFile(null);
+                              setSubscriptionUrl("");
+                              setSaveError("");
+                            }}
+                          />
+                          <span>{tr(source === "file" ? "Из файла" : "По ссылке")}</span>
+                        </label>
+                      ))}
+                    </div>
+                  </fieldset>
+                )}
+                {fileSubscription ? (
+                  <label className="field form-span">
+                    {tr("Файл подписки")}
+                    <input
+                      ref={subscriptionFileInput}
+                      type="file"
+                      disabled={busy}
+                      required={!editingSubscription}
+                      onChange={(event) => {
+                        setSubscriptionFile(event.target.files?.[0] ?? null);
+                        setSaveError("");
+                      }}
+                    />
+                    <small>{tr("JSON, YAML, список ссылок или WireGuard .conf. До 8 МиБ, YAML до 2 МиБ.")}</small>
+                  </label>
+                ) : (
+                <>
+                <label className="field form-span">
+                   {tr(importServer ? "Ссылка сервера" : editingSubscription ? "URL подписки" : "Ссылка подписки или сервера")} <input
+                    name="url"
+                    type={importServer ? "password" : "text"}
+                    dir="ltr"
+                    inputMode="url"
+                    required={!editingSubscription}
+                    autoComplete="off"
+                    spellCheck={false}
+                    className="subscription-url-input"
+                    value={subscriptionUrl}
+                    placeholder={subscriptionUrlBusy ? tr("Загружаю сохранённый URL…") : serverSource ? tr("Оставьте пустым, чтобы сохранить текущую") : "https://…"}
+                    onChange={(event) => {
+                      setSubscriptionUrl(event.target.value);
+                      if (workingSubscriptionId && !serverSource) {
+                        setDiscoveryReady(false);
+                        setDiscoveryMessage(
+                          tr("URL изменён. Загрузите список заново перед сохранением выбора."),
+                        );
+                      }
+                    }}
+                  />
+                  {subscriptionUrlBusy ? <small role="status">{tr("Загрузка ссылки…")}</small> : null}
+                  {!editingSubscription && !importServer ? <small>{tr("Вставьте HTTPS-ссылку подписки или ссылку сервера, например vless://…")}</small> : null}
+                </label>
+                {!importServer && <>
                 <label className="field">
                    {tr("Проверять каждые")} <div className="field-with-unit field-with-select">
                     <input name="refresh_value" type="number" min="1" max="10080" defaultValue={defaultRefreshValue} required />
@@ -1779,32 +1974,9 @@ export function ConnectionDialog({
                     </select>
                   </div>
                 </label>
-                <label className="field form-span">
-                   {tr("URL подписки")} <textarea
-                    name="url"
-                    required
-                    autoComplete="url"
-                    rows={1}
-                    wrap="off"
-                    spellCheck={false}
-                    className="subscription-url-input"
-                    value={subscriptionUrl}
-                    placeholder={subscriptionUrlBusy ? tr("Загружаю сохранённый URL…") : "https://…"}
-                    onChange={(event) => {
-                      setSubscriptionUrl(event.target.value);
-                      if (workingSubscriptionId) {
-                        setDiscoveryReady(false);
-                        setDiscoveryMessage(
-                          tr("URL изменён. Загрузите список заново перед сохранением выбора."),
-                        );
-                      }
-                    }}
-                  />
-                  {subscriptionUrlBusy ? <small role="status">{tr("Загрузка ссылки…")}</small> : null}
-                </label>
-                <fieldset className="subscription-refresh-routing form-span">
+                <fieldset className="subscription-refresh-routing">
                   <legend>{tr("Пути обновления")}</legend>
-                  <div className="subscription-refresh-modes">
+                  <div className="subscription-choice-options" dir="ltr">
                     {[
                       { id: "wan", label: "WAN", direct: true, vpn: false, title: tr("Только прямой WAN") },
                       { id: "wan-vpn", label: "WAN → VPN", direct: true, vpn: true, title: tr("Прямой WAN, затем VPN-резерв") },
@@ -1819,25 +1991,25 @@ export function ConnectionDialog({
                           onChange={() => {
                             setRefreshViaDirect(mode.direct);
                             setRefreshViaVpn(mode.vpn);
+                            if (mode.vpn && !refreshViaActiveOutbounds && (!refreshViaIndependentReserves || !configuredSubscriptionReserves.length)) {
+                              setRefreshViaActiveOutbounds(true);
+                            }
                           }}
                         />
                         <span>{mode.label}</span>
                       </label>
                     ))}
                   </div>
-                  {refreshViaVpn ? (
-                    <div className="subscription-refresh-children">
-                      <Toggle className="subscription-refresh-toggle" label={tr("Рабочие каналы")} checked={refreshViaActiveOutbounds} onChange={setRefreshViaActiveOutbounds} />
-                      <Toggle className="subscription-refresh-toggle" label={tr("Резервные VLESS")} description={tr("{value1} из 3 настроено", { value1: configuredSubscriptionReserves.length })} checked={refreshViaIndependentReserves} onChange={setRefreshViaIndependentReserves} />
-                    </div>
-                  ) : null}
                 </fieldset>
-                 <section className="subscription-location-picker form-span" aria-live="polite">
+                </>}
+                </>
+                )}
+                 {((!importServer && workingSubscriptionId) || discoveryReady || discoveryMessage) && <section className="subscription-location-picker form-span" aria-live="polite">
                    <div className="subscription-location-heading">
                      <div>
-                       <strong>{tr("Данные подписки")}</strong>
+                       <strong>{tr(importServer ? "Сервер" : "Данные подписки")}</strong>
                      </div>
-                     {workingSubscriptionId ? (
+                     {workingSubscriptionId && !localImport ? (
                        <button
                          type="button"
                          className="button button-tertiary"
@@ -1862,7 +2034,7 @@ export function ConnectionDialog({
                    {discoveryMessage ? (
                      <p className="subscription-discovery-message">{discoveryMessage}</p>
                    ) : null}
-                   {discoveryReady ? (
+                   {discoveryReady && !localImport ? (
                      <div className="subscription-provider-meta">
                        <span>
                          <strong>{tr("Срок")}</strong>
@@ -1886,13 +2058,13 @@ export function ConnectionDialog({
                      <div className="subscription-discovery-empty">
                         {tr("Список узлов ещё не загружен.")} </div>
                    )}
-                 </section>
+                 </section>}
                  <Toggle
                    className="form-span subscription-enabled-toggle"
                    name="enabled"
                    defaultChecked={existingSubscription.enabled !== false}
                    tone="state"
-                   label={tr("Подписка включена")}
+                   label={tr(importServer ? "Сервер включён" : "Подписка включена")}
                  />
                </div>
             ) : (
@@ -3145,7 +3317,7 @@ export function ConnectionDialog({
               </div>
             ) : null}
             <div className="modal-actions">
-              {Boolean(subscriptionId) ? (
+              {editingSubscription ? (
                 <button
                   className="button button-danger"
                   type="button"
@@ -3154,7 +3326,9 @@ export function ConnectionDialog({
                     if (!deleteArmed) {
                       setDeleteArmed(true);
                       setSaveError(
-                        tr("Нажмите «Удалить подписку» ещё раз. Секретный URL останется в защищённом хранилище."),
+                        localImport
+                          ? tr(serverSource ? "Нажмите «Удалить сервер» ещё раз." : "Нажмите «Удалить подписку» ещё раз.")
+                          : tr("Нажмите «Удалить подписку» ещё раз. Секретный URL останется в защищённом хранилище."),
                       );
                       return;
                     }
@@ -3173,7 +3347,7 @@ export function ConnectionDialog({
                     }
                   }}
                 >
-                  {deleteArmed ? tr("Удалить подписку") : tr("Подготовить удаление")}
+                  {deleteArmed ? tr(serverSource ? "Удалить сервер" : "Удалить подписку") : tr("Подготовить удаление")}
                 </button>
               ) : null}
               <button
@@ -3188,7 +3362,15 @@ export function ConnectionDialog({
                 type="submit"
                 disabled={busy}
               >
-                {busy
+                {kind === "subscription" && importServer
+                  ? tr(busy ? "Сохраняю…" : editingSubscription ? "Сохранить изменения" : "Импортировать сервер")
+                  : kind === "subscription" && fileSubscription
+                  ? busy
+                    ? tr("Сохраняю…")
+                    : subscriptionFile || !editingSubscription
+                      ? tr("Импортировать файл")
+                      : tr("Сохранить изменения")
+                  : busy
                   ? discoveryReady
                     ? tr("Сохраняю…")
                     : tr("Загружаю список…")

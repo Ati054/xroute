@@ -286,6 +286,7 @@ export function Routing({
   const routingNodesById = new Map(routingNodes.map((node) => [asText(node.id, ""), node]));
   const routingNodesError = routingNodesLoaded ? routingInventory.error : "";
   const routingRegions = subscriptionRegionGroups(routingNodes, locale);
+  const standaloneNodes = routingNodes.filter((node) => node.source_type === "standalone-server");
   const configuredWireguardExits = asObjectList(
     asObject(asObject(config.system).networking).wireguard_egress_exits,
   );
@@ -407,7 +408,7 @@ export function Routing({
           return {
             id: nodeId,
             provider: candidateProvider(nodeId),
-            label: live?.label ?? nodeDisplayLabel(asText(metadata?.label, token ? selectorDescription(token, routingRegions, configuredWireguardExits, configuredReverseVlessExits, locale).title : nodeId), metadata, routingNodes),
+            label: live?.label ?? nodeDisplayLabel(asText(metadata?.label, token ? selectorDescription(token, routingRegions, configuredWireguardExits, configuredReverseVlessExits, locale, [], standaloneNodes).title : nodeId), metadata, routingNodes),
             country: live?.country ?? asText(metadata?.country, ""),
             selected: live?.selected ?? false,
             available: live?.available ?? false,
@@ -425,7 +426,7 @@ export function Routing({
             ? !routingNodesLoaded
               ? [tr("Проверяю выбранные узлы…")]
               : selectionOrder.map(
-                  (token) => selectorDescription(token, routingRegions, configuredWireguardExits, configuredReverseVlessExits, locale, asObjectList(policy.node_groups)).title,
+                  (token) => selectorDescription(token, routingRegions, configuredWireguardExits, configuredReverseVlessExits, locale, asObjectList(policy.node_groups), standaloneNodes).title,
                 )
             : cities.length
             ? cities

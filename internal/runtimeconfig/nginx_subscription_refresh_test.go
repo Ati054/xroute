@@ -16,7 +16,7 @@ const nginxRefreshTestAPI = `location /api/ {
 }`
 
 func TestNginxSubscriptionRefreshTimeoutMigration(t *testing.T) {
-	for _, variant := range []string{"ordinary", "spacing", "generic-timeout", "already-scoped", "stale-scoped", "comments"} {
+	for _, variant := range []string{"ordinary", "spacing", "generic-timeout", "already-scoped", "stale-scoped", "existing-without-upload", "comments"} {
 		t.Run(variant, func(t *testing.T) {
 			api := nginxRefreshTestAPI
 			prefix := ""
@@ -25,13 +25,18 @@ func TestNginxSubscriptionRefreshTimeoutMigration(t *testing.T) {
 				api = strings.ReplaceAll(api, "location /api/ {", "location\n '/api/'\t{")
 			case "generic-timeout":
 				api = strings.Replace(api, "proxy_buffering off;", "proxy_buffering off; proxy_read_timeout 60s;", 1)
-			case "already-scoped", "stale-scoped":
+			case "already-scoped", "stale-scoped", "existing-without-upload":
 				prefix = strings.Replace(api, "location /api/", "location ~ \""+nginxSubscriptionRefreshPattern+"\"", 1)
 				duration := "180s"
+				uploadLimit := " client_max_body_size 8m;"
 				if variant == "stale-scoped" {
 					duration = "60s"
+					uploadLimit = " client_max_body_size 2m;"
 				}
-				prefix = strings.Replace(prefix, "proxy_buffering off;", "proxy_buffering off; proxy_read_timeout "+duration+";", 1)
+				if variant == "existing-without-upload" {
+					uploadLimit = ""
+				}
+				prefix = strings.Replace(prefix, "proxy_buffering off;", "proxy_buffering off; proxy_read_timeout "+duration+";"+uploadLimit, 1)
 			case "comments":
 				prefix = "# location ~ " + nginxSubscriptionRefreshPattern + " { proxy_read_timeout 180s; }\n"
 			}
@@ -52,7 +57,7 @@ func TestNginxSubscriptionRefreshTimeoutMigration(t *testing.T) {
 				if len(block.words) == 3 && block.words[0] == "location" && block.words[2] == nginxSubscriptionRefreshPattern {
 					count++
 					body := updated[block.body : block.end-1]
-					if !strings.Contains(body, "proxy_read_timeout 180s;") || !strings.Contains(body, "Authorization $http_authorization;") || !strings.Contains(body, `X-Synthetic-Guard "kept; { }";`) || strings.Contains(body, "Bearer") {
+					if !strings.Contains(body, "proxy_read_timeout 180s;") || !strings.Contains(body, "client_max_body_size 8m;") || !strings.Contains(body, "Authorization $http_authorization;") || !strings.Contains(body, `X-Synthetic-Guard "kept; { }";`) || strings.Contains(body, "Bearer") {
 						t.Fatal("refresh timeout or saved authentication/guards changed")
 					}
 				}

@@ -16,12 +16,12 @@ func hasSubscriptionCatalogNodes(nodes []map[string]any) bool {
 	return false
 }
 
-func (server *Server) subscriptionCatalogCompatibilityAdmission(id string, base subscriptionCatalogBase) error {
+func (server *Server) subscriptionCatalogCompatibilityAdmission(base subscriptionCatalogBase) error {
 	state, err := server.repository.auxiliary("subscription-nodes")
 	if err != nil {
 		return err
 	}
-	entry, _ := state[id].(map[string]any)
+	entry, _ := state[base.entryKey].(map[string]any)
 	revision, err := revisionFor(entry)
 	if err != nil || revision != base.entryRevision {
 		return errSubscriptionCommitBusy

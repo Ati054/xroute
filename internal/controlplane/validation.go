@@ -1,6 +1,8 @@
 package controlplane
 
 import (
+	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"net"
@@ -691,6 +693,24 @@ func (result *configValidation) validatePolicySettings(entities map[string][]map
 					if strings.TrimSpace(name) == "" || len(name) > 128 {
 						result.add(groupPath+".name", "required", "Node group name must contain 1–128 characters.")
 					}
+					if group["provider_group_id"] != nil || group["provider_mode"] != nil || group["provider_member"] != nil {
+						id, _ := group["provider_group_id"].(string)
+						if _, err := hex.DecodeString(id); len(id) != 24 || err != nil || strings.ToLower(id) != id {
+							result.add(groupPath+".provider_group_id", "identifier", "Invalid subscription group ID.")
+						}
+						mode, _ := group["provider_mode"].(string)
+						member, _ := group["provider_member"].(string)
+						_, memberErr := hex.DecodeString(member)
+						if mode == "selector" && (len(member) != 16 || memberErr != nil || strings.ToLower(member) != member) || mode == "urltest" && group["provider_member"] != nil || mode != "selector" && mode != "urltest" {
+							result.add(groupPath+".provider_member", "selection", "Choose a valid member or URLTest group from the subscription.")
+						}
+						for _, field := range []string{"subscription_ids", "countries", "protocols", "name_contains", "name_excludes", "name_include", "name_exclude"} {
+							if _, exists := group[field]; exists {
+								result.add(groupPath+"."+field, "conflict", "An imported group cannot be combined with local filters.")
+							}
+						}
+						continue
+					}
 					filters := 0
 					for _, field := range []string{"subscription_ids", "countries", "protocols"} {
 						if value, exists := group[field]; exists {
@@ -708,7 +728,30 @@ func (result *configValidation) validatePolicySettings(entities map[string][]map
 							}
 						}
 					}
-					if value, exists := group["name_contains"]; exists {
+					_, hasInclude := group["name_include"]
+					_, hasExclude := group["name_exclude"]
+					if hasInclude || hasExclude {
+						for _, field := range []string{"name_include", "name_exclude"} {
+							if value, exists := group[field]; exists {
+								raw, ok := value.(string)
+								terms, err := runtimeconfig.ParseNodeNameFilter(raw)
+								switch {
+								case !ok:
+									result.add(groupPath+"."+field, "type", "Node name filter must be a string.")
+								case err != nil:
+									result.add(groupPath+"."+field, "syntax", err.Error())
+								default:
+									filters += len(terms)
+								}
+							}
+						}
+						for _, field := range []string{"name_contains", "name_excludes"} {
+							if _, exists := group[field]; exists {
+								result.add(groupPath+"."+field, "conflict", "A node filter cannot mix current and legacy name rules.")
+							}
+						}
+					}
+					if value, exists := group["name_contains"]; exists && !hasInclude && !hasExclude {
 						needle, ok := value.(string)
 						if !ok || len(needle) > 128 {
 							result.add(groupPath+".name_contains", "type", "Name filter must be a string of at most 128 characters.")
@@ -716,7 +759,7 @@ func (result *configValidation) validatePolicySettings(entities map[string][]map
 							filters++
 						}
 					}
-					if value, exists := group["name_excludes"]; exists {
+					if value, exists := group["name_excludes"]; exists && !hasInclude && !hasExclude {
 						excluded, ok := value.(string)
 						if !ok || len(excluded) > 128 {
 							result.add(groupPath+".name_excludes", "type", "Excluded words must be a string of at most 128 characters.")
@@ -981,6 +1024,19 @@ func (result *configValidation) validateSubscriptionSettings(entities map[string
 		}
 		if overrides, exists := subscription["location_overrides"]; exists {
 			result.validateLocationOverrides(overrides, path+".location_overrides")
+		}
+		if subscriptionUsesLocalImport(subscription) {
+			value, err := base64.RawURLEncoding.DecodeString(subscriptionText(subscription["file_source_id"]))
+			if err != nil || len(value) != 16 {
+				result.add(path+".file_source_id", "reference", "File subscription identity is invalid.")
+			}
+			if subscription["url_secret_ref"] != nil || subscription["url"] != nil {
+				result.add(path+".source_kind", "conflict", "File subscription cannot have a URL.")
+			}
+			continue
+		}
+		if kind := subscription["source_kind"]; kind != nil && kind != "url" {
+			result.add(path+".source_kind", "value", "Subscription source type is invalid.")
 		}
 		if subscription["enabled"] == false {
 			continue

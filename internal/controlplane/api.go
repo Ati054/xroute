@@ -303,7 +303,13 @@ func (server *Server) ServeHTTP(response http.ResponseWriter, request *http.Requ
 	response.Header().Set("Content-Security-Policy", "default-src 'none'; frame-ancestors 'none'")
 	streamingUpload := request.Method == http.MethodPut &&
 		(request.URL.Path == apiPrefix+"/lifecycle/image-upload" || request.URL.Path == apiPrefix+"/recovery/backups/upload")
-	if request.ContentLength > maxRequestBytes && !streamingUpload {
+	subscriptionImport := request.Method == http.MethodPost && request.URL.Path == apiPrefix+"/subscriptions/import"
+	subscriptionUpload := subscriptionImport || request.Method == http.MethodPut && isSubscriptionRefreshRequest(request)
+	if subscriptionImport && request.ContentLength > subscriptionImportRequestLimit {
+		server.writeError(response, requestID, http.StatusRequestEntityTooLarge, "request_too_large", "Subscription import exceeds its size limit.")
+		return
+	}
+	if request.ContentLength > maxRequestBytes && !streamingUpload && !subscriptionUpload {
 		server.writeError(response, requestID, http.StatusRequestEntityTooLarge, "request_too_large", "Request body exceeds the allowed safety limit.")
 		return
 	}
@@ -323,11 +329,14 @@ func (server *Server) ServeHTTP(response http.ResponseWriter, request *http.Requ
 		// independently. Extend only these authenticated operation responses.
 		controller := http.NewResponseController(response)
 		_ = controller.SetWriteDeadline(server.now().Add(applyResponseTimeout))
-	} else if isSubscriptionRefreshRequest(request) {
+	} else if subscriptionImport || isSubscriptionRefreshRequest(request) {
 		// Admission and download share a context of at most 30 seconds. Leave
 		// response headroom for the separate bounded local import, atomic
 		// publication and structured errors instead of a proxy 504.
 		controller := http.NewResponseController(response)
+		if subscriptionUpload {
+			_ = controller.SetReadDeadline(server.now().Add(30 * time.Second))
+		}
 		_ = controller.SetWriteDeadline(server.now().Add(subscriptionRefreshResponseTimeout))
 	}
 	request = request.WithContext(context.WithValue(request.Context(), requestIDKey{}, requestID))
@@ -389,7 +398,9 @@ func (server *Server) routes() {
 	server.mux.HandleFunc("POST "+apiPrefix+"/runtime/watchdog", server.recordWatchdog)
 	server.mux.HandleFunc("GET "+apiPrefix+"/reverse-vless-exits/{exit}/client-config", server.reverseVLESSClientConfig)
 	server.mux.HandleFunc("GET "+apiPrefix+"/subscriptions/{subscription}/url", server.revealSubscriptionURL)
+	server.mux.HandleFunc("POST "+apiPrefix+"/subscriptions/import", server.importNewSubscription)
 	server.mux.HandleFunc("POST "+apiPrefix+"/subscriptions/{subscription}/refresh", server.refreshSubscription)
+	server.mux.HandleFunc("PUT "+apiPrefix+"/subscriptions/{subscription}/refresh", server.refreshSubscription)
 	server.mux.HandleFunc("GET "+apiPrefix+"/subscriptions/{subscription}/nodes", server.subscriptionNodes)
 	server.mux.HandleFunc("POST "+apiPrefix+"/transports/{transport}/http-path/reveal", server.revealTransportHTTPPath)
 	server.mux.HandleFunc("POST "+apiPrefix+"/remote-users/{user}/subscription-link", server.remoteSubscriptionLink)

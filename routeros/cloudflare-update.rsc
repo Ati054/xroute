@@ -30,7 +30,7 @@
 :if ($xrouteDelegated != true) do={
 
 # XROUTE Cloudflare IPv4+IPv6 updater.
-# Both official feeds are validated into staging lists before either live list
+# Both families in the official IP API response are staged before either list
 # changes. New entries are added before stale entries are removed, so origin
 # filtering never has a fail-open gap and a bad download preserves both LKGs.
 
@@ -40,60 +40,54 @@
   :local v6stage "SB_CLOUDFLARE_V6_NEXT"
   :local v4live "SB_CLOUDFLARE_V4"
   :local v6live "SB_CLOUDFLARE_V6"
-  :local v4response
-  :local v6response
-  :local downloadsOk true
-
-  :onerror sbCloudflareV4Error in={
-    :set v4response [/tool/fetch url="https://www.cloudflare.com/ips-v4" output=user as-value idle-timeout=60s]
-  } do={ :set downloadsOk false; :log error ("XROUTE: Cloudflare IPv4 fetch failed: " . $sbCloudflareV4Error) }
-  :onerror sbCloudflareV6Error in={
-    :set v6response [/tool/fetch url="https://www.cloudflare.com/ips-v6" output=user as-value idle-timeout=60s]
-  } do={ :set downloadsOk false; :log error ("XROUTE: Cloudflare IPv6 fetch failed: " . $sbCloudflareV6Error) }
-  :if (($downloadsOk = false) || (($v4response->"status") != "finished") || (($v6response->"status") != "finished")) do={
-    :log error "XROUTE: Cloudflare feed fetch failed; keeping both current allow-lists"
-  } else={
+  :local v4data
+  :local v6data
+  :onerror sbCloudflareFetchError in={
+    :local response [/tool/fetch url="https://api.cloudflare.com/client/v4/ips" output=user as-value idle-timeout=60s check-certificate=yes-without-crl http-max-redirect-count=0]
+    :if (($response->"status") != "finished") do={ :error "Cloudflare download did not finish" }
+    :local payload [:deserialize from=json options=json.no-string-conversion value=($response->"data")]
+    :if (($payload->"success") != true) do={ :error "Cloudflare API returned an unsuccessful response" }
+    :local records ($payload->"result")
+    :set v4data ($records->"ipv4_cidrs")
+    :set v6data ($records->"ipv6_cidrs")
+    :if (([:typeof $v4data] != "array") || ([:typeof $v6data] != "array")) do={ :error "Cloudflare response lacks CIDR arrays" }
+  } do={
+    :log error ("XROUTE: Cloudflare feed failed; keeping both current allow-lists: " . $sbCloudflareFetchError)
+    :return
+  }
 
   /ip/firewall/address-list/remove [find where list=$v4stage and comment="XROUTE cloudflare staging v4"]
   /ipv6/firewall/address-list/remove [find where list=$v6stage and comment="XROUTE cloudflare staging v6"]
-  :local v4data ($v4response->"data")
-  :local v6data ($v6response->"data")
   :local v4accepted 0
   :local v6accepted 0
 
-  :while ([:len $v4data] > 0) do={
-    :local newline [:find $v4data "\n"]
-    :local line ""
-    :if ([:typeof $newline] = "nil") do={ :set line $v4data; :set v4data "" } else={
-      :set line [:pick $v4data 0 $newline]
-      :set v4data [:pick $v4data ($newline + 1) [:len $v4data]]
-    }
-    :if (([:len $line] > 0) && ([:pick $line ([:len $line] - 1) [:len $line]] = "\r")) do={ :set line [:pick $line 0 ([:len $line] - 1)] }
-    :if (([:len $line] > 0) && ([:typeof [:find $line "/"]] != "nil") && ([:typeof [:find $line " "]] = "nil") && ([:typeof [:find $line ":"]] = "nil")) do={
-      :do {
-        /ip/firewall/address-list/add list=$v4stage address=$line comment="XROUTE cloudflare staging v4"
-        :set v4accepted ($v4accepted + 1)
-      } on-error={ :log error "XROUTE: invalid IPv4 CIDR in Cloudflare feed" }
+  :foreach line in=$v4data do={
+    :local slash [:find $line "/"]
+    :if (([:typeof $line] = "str") && ([:typeof $slash] = "num") && ([:typeof [:toip [:pick $line 0 $slash]]] = "ip")) do={
+      :local bits [:tonum [:pick $line ($slash + 1) [:len $line]]]
+      :if (([:typeof $bits] = "num") && ($bits >= 8) && ($bits <= 32)) do={
+        :do {
+          /ip/firewall/address-list/add list=$v4stage address=$line comment="XROUTE cloudflare staging v4"
+          :set v4accepted ($v4accepted + 1)
+        } on-error={ :log error "XROUTE: invalid IPv4 CIDR in Cloudflare feed" }
+      }
     }
   }
 
-  :while ([:len $v6data] > 0) do={
-    :local newline [:find $v6data "\n"]
-    :local line ""
-    :if ([:typeof $newline] = "nil") do={ :set line $v6data; :set v6data "" } else={
-      :set line [:pick $v6data 0 $newline]
-      :set v6data [:pick $v6data ($newline + 1) [:len $v6data]]
-    }
-    :if (([:len $line] > 0) && ([:pick $line ([:len $line] - 1) [:len $line]] = "\r")) do={ :set line [:pick $line 0 ([:len $line] - 1)] }
-    :if (([:len $line] > 0) && ([:typeof [:find $line "/"]] != "nil") && ([:typeof [:find $line " "]] = "nil") && ([:typeof [:find $line ":"]] != "nil")) do={
-      :do {
-        /ipv6/firewall/address-list/add list=$v6stage address=$line comment="XROUTE cloudflare staging v6"
-        :set v6accepted ($v6accepted + 1)
-      } on-error={ :log error "XROUTE: invalid IPv6 CIDR in Cloudflare feed" }
+  :foreach line in=$v6data do={
+    :local slash [:find $line "/"]
+    :if (([:typeof $line] = "str") && ([:typeof $slash] = "num") && ([:typeof [:toip6 [:pick $line 0 $slash]]] = "ip6")) do={
+      :local bits [:tonum [:pick $line ($slash + 1) [:len $line]]]
+      :if (([:typeof $bits] = "num") && ($bits >= 16) && ($bits <= 128)) do={
+        :do {
+          /ipv6/firewall/address-list/add list=$v6stage address=$line comment="XROUTE cloudflare staging v6"
+          :set v6accepted ($v6accepted + 1)
+        } on-error={ :log error "XROUTE: invalid IPv6 CIDR in Cloudflare feed" }
+      }
     }
   }
 
-  :if (($v4accepted < 10) || ($v6accepted < 5)) do={
+  :if (($v4accepted < 10) || ($v6accepted < 5) || ($v4accepted != [:len $v4data]) || ($v6accepted != [:len $v6data])) do={
     /ip/firewall/address-list/remove [find where list=$v4stage and comment="XROUTE cloudflare staging v4"]
     /ipv6/firewall/address-list/remove [find where list=$v6stage and comment="XROUTE cloudflare staging v6"]
     :log error ("XROUTE: Cloudflare feed validation failed (v4=" . $v4accepted . ", v6=" . $v6accepted . "); keeping both current allow-lists")
@@ -124,7 +118,6 @@
   /ip/firewall/address-list/remove [find where list=$v4stage and comment="XROUTE cloudflare staging v4"]
   /ipv6/firewall/address-list/remove [find where list=$v6stage and comment="XROUTE cloudflare staging v6"]
   :log info ("XROUTE: Cloudflare allow-lists updated (v4=" . $v4accepted . ", v6=" . $v6accepted . ")")
-  }
   }
 } comment="XROUTE Cloudflare updater"
 

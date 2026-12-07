@@ -33,7 +33,7 @@ func startupCatalogProbeFixture(t *testing.T, count, disabled int, mixed bool) (
 		if index < disabled {
 			node["enabled"] = false
 		}
-		record, err := subscriptionCatalogRecord(subscription, node, nil)
+		record, err := subscriptionCatalogRecord(subscription, node, nil, "")
 		if err != nil {
 			t.Fatal(err)
 		}

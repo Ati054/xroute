@@ -79,7 +79,8 @@ func RenderCatalogOutbound(record subscriptioncatalog.Record) (json.RawMessage, 
 			leaf = append(leaf, outbound)
 		}
 	}
-	if len(leaf) != 1 || (textValue(node["protocol"]) != "vless" && textValue(node["protocol"]) != "hysteria2") {
+	if len(leaf) != 1 || textValue(leaf[0]["type"]) != "xray-subscription" &&
+		textValue(node["protocol"]) != "vless" && textValue(node["protocol"]) != "hysteria2" {
 		return nil, errors.New("unsupported catalog outbound definition")
 	}
 	converted, err := ConvertXrayOutbounds(leaf, "", nil, nil)

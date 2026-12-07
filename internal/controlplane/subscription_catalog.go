@@ -38,7 +38,7 @@ func decodeSubscriptionCatalogRef(value any) (subscriptioncatalog.Ref, error) {
 
 func subscriptionCatalogNode(subscription map[string]any, reference any) map[string]any {
 	options := make(map[string]any)
-	for _, name := range []string{"id", "enabled", "display_name", "location_overrides"} {
+	for _, name := range []string{"id", "enabled", "display_name", "location_overrides", "source_kind"} {
 		if value, exists := subscription[name]; exists {
 			options[name] = value
 		}
@@ -191,6 +191,9 @@ func (catalog *subscriptionRuntimeCatalog) WalkMetadata(ctx context.Context, emi
 			metadata = withSubscriptionLocationOverride(metadata, source.options)
 			metadata["id"] = row.ID
 			metadata["subscription_id"] = source.options["id"]
+			if source.options["source_kind"] == "server" {
+				metadata["source_type"] = "standalone-server"
+			}
 			metadata["subscription_display_name"] = stringDefault(source.options["display_name"], subscriptionText(source.options["id"]))
 			fingerprint := subscriptionText(metadata["definition_fingerprint"])
 			delete(metadata, "definition_fingerprint")
@@ -232,6 +235,7 @@ func subscriptionCatalogIdentity(value string) subscriptioncatalog.Key {
 
 func subscriptionConnectionFingerprint(node map[string]any, secrets map[string]string) (string, error) {
 	connection := cloneJSONObject(node)
+	delete(connection, "_provider_groups")
 	for _, name := range []string{"id", "label", "enabled", "subscription_id", "subscription_display_name", "selection_identity", "selection_key", "legacy_selection_key", "stable_identity", "country", "city", "city_source", "location_key", "credential_identity"} {
 		delete(connection, name)
 	}

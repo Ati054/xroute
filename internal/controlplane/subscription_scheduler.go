@@ -77,12 +77,12 @@ func (server *Server) refreshOneDueSubscription(ctx context.Context) (time.Durat
 	enabled := 0
 	for _, raw := range collectionArray(active["subscriptions"]) {
 		subscription, ok := raw.(map[string]any)
-		if !ok || subscription["enabled"] == false {
+		if !ok || subscription["enabled"] == false || subscriptionUsesLocalImport(subscription) {
 			continue
 		}
 		enabled++
 		id := subscriptionText(subscription["id"])
-		last := latestSubscriptionAttempt(nodesState[id], statusState[id])
+		last := latestSubscriptionAttempt(nodesState[subscriptionInventoryKey(nodesState, subscription)], statusState[id])
 		interval := subscriptionRefreshInterval(subscription)
 		if last.IsZero() || !now.Before(last.Add(interval)) {
 			if due == nil {
@@ -115,7 +115,14 @@ func (server *Server) refreshOneDueSubscription(ctx context.Context) (time.Durat
 	if err := server.repository.saveAuxiliary("subscription-refresh-status", statusState); err != nil {
 		return subscriptionSchedulerBatch, err
 	}
-	server.auditBackground("subscriptions.refresh", map[string]any{"id": id, "scheduled": true, "ok": refreshErr == nil})
+	details := map[string]any{"id": id, "scheduled": true, "ok": refreshErr == nil}
+	if refreshErr != nil {
+		details["error_code"] = subscriptionRefreshErrorCode(refreshErr)
+		addSubscriptionFailureDiagnostics(details, refreshErr)
+	} else {
+		copySubscriptionResultDiagnostics(details, result)
+	}
+	server.auditBackground("subscriptions.refresh", details)
 	return subscriptionSchedulerBatch, refreshErr
 }
 

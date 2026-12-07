@@ -365,14 +365,15 @@ AES-256-GCM защищает целостность/содержимое; scrypt
 Релизный lockfile использует:
 Next.js / eslint-config-next 16.4.6, React / React DOM / RSC 19.3.1,
 Vite 8.3.8, Vinext 1.4.5, RSC plugin 0.5.37,
-Cloudflare Vite plugin 1.69.1 и Wrangler 4.160.0; совместимые транзитивные
+Cloudflare Vite plugin 1.72.1 и Wrangler 4.171.0; совместимые транзитивные
 зависимости также обновлены. В частности, обе используемые ветви `sharp`
 закреплены на 0.35.5 с исправлениями
 [GHSA-rgj7-g3m4-5g8c](https://github.com/advisories/GHSA-rgj7-g3m4-5g8c) и
 [GHSA-wq5f-xc86-pv6w](https://github.com/advisories/GHSA-wq5f-xc86-pv6w).
 Закреплены исправленные `brace-expansion` 1.1.21/5.0.12, `fast-uri` 3.1.9,
-`fflate` 0.7.5 и `source-map-js` 1.2.2. Для цепочки TypeScript ESLint отдельно
-закреплён `minimatch` 11.0.1; проверка lint остаётся обязательной после обновления.
+`fflate` 0.7.5 и `source-map-js` 1.2.2. В инструментах сборки закреплены
+`cross-spawn` 7.1.1, `terser` 5.51.3 и `minimatch` 9.0.8/11.0.10.
+Проверка lint остаётся обязательной после обновления.
 Next.js и RSC обновлены с учётом
 [Next.js SVG Image Optimization](https://github.com/advisories/GHSA-2464-fhr4-w9xw)
 и [React Server Components](https://github.com/advisories/GHSA-xqc2-xf4c-x3h3).

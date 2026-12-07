@@ -646,6 +646,25 @@ func TestValidateCurrentConfigRequiresWholeWordsForGroupExclusions(t *testing.T)
 	}
 }
 
+func TestValidateCurrentConfigSubscriptionNameFilter(t *testing.T) {
+	config := currentConfigFixture(t)
+	group := map[string]any{"id": "filtered", "name": "Filtered", "name_exclude": `trial server | "Spare, 01"`}
+	config["policies"] = []any{map[string]any{"id": "route", "node_groups": []any{group}}}
+	const path = "policies[0].node_groups[0]"
+	if result := validateCurrentConfig(config); hasValidationPath(result.Errors, path) || hasValidationPath(result.Errors, path+".name_exclude") {
+		t.Fatalf("valid exclusion-only filter was rejected: %#v", result.Errors)
+	}
+	group["name_exclude"] = `"unterminated`
+	if result := validateCurrentConfig(config); !hasValidationPath(result.Errors, path+".name_exclude") {
+		t.Fatalf("invalid quoting was accepted: %#v", result.Errors)
+	}
+	group["name_exclude"] = "test"
+	group["name_contains"] = "Europe"
+	if result := validateCurrentConfig(config); !hasValidationPath(result.Errors, path+".name_contains") {
+		t.Fatalf("mixed semantics were accepted: %#v", result.Errors)
+	}
+}
+
 func TestValidateCurrentConfigRejectsMalformedCustomRoutes(t *testing.T) {
 	config := currentConfigFixture(t)
 	config["policies"] = []any{map[string]any{

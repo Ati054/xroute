@@ -30,11 +30,12 @@ the disk containing Docker and temporary files. On Windows with WSL, use:
 node scripts/check-build-space.mjs --wsl <distribution> -- wsl.exe --distribution <distribution> --user root --cd / --exec bash <build-script>
 ```
 
-The wrapper requires at least 8 GiB available on every checked filesystem and
-does not run the build if a disk check fails. It neither deletes files nor
-restarts services. Run it before each large build phase; it is an admission
-check, not a reservation against concurrent disk writers. A larger build may
-need a higher `--min-free-gib` value.
+The wrapper requires at least 8 GiB available on every checked filesystem. On
+Windows it checks the requested host paths and the registered WSL distribution's
+storage volume before launching WSL. It then checks Docker and temporary storage
+inside the distribution. A low disk or a failed check stops the build. Run the
+wrapper before each large build phase. Concurrent writes can consume the free
+space after the check, so use a higher `--min-free-gib` for larger builds.
 
 Without `--wsl`, only local paths are checked. Repeat `--path` for additional
 output volumes and `--wsl-path` for nondefault guest storage paths. A command

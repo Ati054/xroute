@@ -16,7 +16,7 @@ import (
 
 func TestCDNSyncAddsBeforeRemovingAndVerifiesExecution(t *testing.T) {
 	for _, provider := range []string{"cloudflare", "gcore", "edgecenter", "yandex", "beeline", "timeweb"} {
-		for _, mode := range []string{"ok", "silent-script-failure", "unowned", "failed-second-batch"} {
+		for _, mode := range []string{"ok", "delta-refresh", "silent-script-failure", "unowned", "failed-second-batch"} {
 			t.Run(provider+"/"+mode, func(t *testing.T) {
 				values := []string{}
 				for i := 0; i < 405; i++ {
@@ -30,6 +30,11 @@ func TestCDNSyncAddsBeforeRemovingAndVerifiesExecution(t *testing.T) {
 				rows := []map[string]any{{"list": name, "address": "9.9.9.0/24", "comment": prefix + "old"}, {"list": "user-list", "address": "1.1.1.1", "comment": "personal"}}
 				if mode == "unowned" {
 					rows[0]["comment"] = "personal"
+				}
+				if mode == "delta-refresh" {
+					for _, value := range values[:403] {
+						rows = append(rows, map[string]any{"list": name, "address": strings.TrimSuffix(value, "/32"), "comment": prefix + "previous"})
+					}
 				}
 				var script string
 				runs, prunes := 0, 0
@@ -62,19 +67,36 @@ func TestCDNSyncAddsBeforeRemovingAndVerifiesExecution(t *testing.T) {
 							t.Error("RouterOS field name reused as loop variable")
 						}
 						match := regexp.MustCompile(`:foreach cidr in=\{([^}]+)\}`).FindStringSubmatch(script)
-						comments := regexp.MustCompile(regexp.QuoteMeta(prefix)+`[0-9a-f]{12}`).FindAllString(script, -1)
-						if len(comments) == 0 {
-							t.Error("missing generation")
+						if len(match) == 0 {
+							t.Error("missing target CIDRs")
 							return
 						}
-						generation := comments[0]
-						if len(match) > 0 {
-							for _, raw := range strings.Split(match[1], ";") {
+						batch := strings.Split(match[1], ";")
+						if strings.Contains(script, "/ip/firewall/address-list/remove $row") {
+							prunes++
+							removed := map[string]bool{}
+							for _, raw := range batch {
+								removed[strings.Trim(raw, `"`)] = true
+							}
+							kept := rows[:0]
+							for _, row := range rows {
+								if text(row["list"]) != name || !removed[text(row["address"])] {
+									kept = append(kept, row)
+								}
+							}
+							rows = kept
+						} else {
+							generation := regexp.MustCompile(regexp.QuoteMeta(prefix) + `[0-9a-f]{12}`).FindString(script)
+							if generation == "" {
+								t.Error("missing generation")
+								return
+							}
+							for _, raw := range batch {
 								address := strings.Trim(raw, `"`)
 								found := false
 								for _, row := range rows {
 									if text(row["list"]) == name && text(row["address"]) == address {
-										row["comment"] = generation
+										t.Errorf("unnecessary write for unchanged CDN address %s", address)
 										found = true
 									}
 								}
@@ -82,15 +104,6 @@ func TestCDNSyncAddsBeforeRemovingAndVerifiesExecution(t *testing.T) {
 									rows = append(rows, map[string]any{"list": name, "address": address, "comment": generation})
 								}
 							}
-						} else {
-							prunes++
-							kept := []map[string]any{}
-							for _, row := range rows {
-								if text(row["list"]) != name || text(row["comment"]) == generation {
-									kept = append(kept, row)
-								}
-							}
-							rows = kept
 						}
 						fmt.Fprint(w, `{}`)
 					case r.Method == "DELETE" && r.URL.Path == "/rest/system/script/*1":
@@ -109,11 +122,15 @@ func TestCDNSyncAddsBeforeRemovingAndVerifiesExecution(t *testing.T) {
 				}
 				defer client.CloseIdleConnections()
 				err = client.SyncCDNSources(context.Background(), provider, values)
-				if mode == "ok" {
-					if err != nil || runs != 4 || prunes != 1 || len(rows) != 406 {
+				if mode == "ok" || mode == "delta-refresh" {
+					wantRuns := 6
+					if mode == "delta-refresh" {
+						wantRuns = 2
+					}
+					if err != nil || runs != wantRuns || prunes != 1 || len(rows) != 406 {
 						t.Fatalf("%v runs=%d prunes=%d rows=%d", err, runs, prunes, len(rows))
 					}
-					if err := client.SyncCDNSources(context.Background(), provider, values); err != nil || runs != 4 {
+					if err := client.SyncCDNSources(context.Background(), provider, values); err != nil || runs != wantRuns {
 						t.Fatalf("unchanged sync was not a no-op: %v", err)
 					}
 				} else {

@@ -45,8 +45,16 @@ func TestRefusalProducesCompleteDNSMessage(t *testing.T) {
 			if response.AuthenticatedData || response.Authoritative || response.Truncated || !response.RecursionDesired || !response.CheckingDisabled {
 				t.Errorf("request-only flags leaked into response: %+v", response.MsgHdr)
 			}
-			if len(response.Question) != 1 || response.Question[0] != request.Question[0] || len(response.Answer)+len(response.Ns)+len(response.Extra) != 0 {
+			if len(response.Question) != 1 || response.Question[0] != request.Question[0] || len(response.Answer)+len(response.Ns) != 0 {
 				t.Errorf("unexpected response sections: %+v", response)
+			}
+			if edns {
+				opt := response.IsEdns0()
+				if len(response.Extra) != 1 || opt == nil || !opt.Do() || opt.Version() != 0 || len(opt.Option) != 0 {
+					t.Errorf("want one empty EDNS(0) option with DO: %v", response.Extra)
+				}
+			} else if len(response.Extra) != 0 {
+				t.Errorf("unexpected additional records: %v", response.Extra)
 			}
 			canonical, err := response.Pack()
 			if err != nil || !bytes.Equal(canonical, wire) {

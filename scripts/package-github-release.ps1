@@ -86,32 +86,48 @@ try {
         }
     }
 
+    # A release must be able to consume the providers' current feeds.
+    $previousLiveCdnCheck = $env:SB_TEST_LIVE_CDN_FEEDS
+    try {
+        $env:SB_TEST_LIVE_CDN_FEEDS = '1'
+        & go test ./internal/cdnfeed -run '^TestLiveOfficialFeeds$' -v -count=1 -timeout=3m
+        if ($LASTEXITCODE -ne 0) { throw 'Official CDN origin feed checks failed. Existing release assets were preserved.' }
+    } finally {
+        $env:SB_TEST_LIVE_CDN_FEEDS = $previousLiveCdnCheck
+    }
+
     $bundleName = "xroute-$version-routeros-bundle.zip"
     if ($Architecture -eq "amd64") { $bundleName = "xroute-$version-routeros-amd64-bundle.zip" }
     $bundlePath = Join-Path $outputRoot $bundleName
-    $stagingRoot = Join-Path $outputRoot ".bundle-staging"
     $obsoleteInstallers = foreach ($arch in @('arm64', 'amd64')) {
         Join-Path $outputRoot "xroute-$version-install-$arch.rsc"
         Join-Path $outputRoot "xroute-$version-install-$arch.rsc.sha256"
     }
-    foreach ($target in @($bundlePath, "$bundlePath.sha256", (Join-Path $outputRoot $archiveName), (Join-Path $outputRoot "$archiveName.sha256"), (Join-Path $outputRoot ([System.IO.Path]::GetFileName($manifestPath))), (Join-Path $outputRoot ([System.IO.Path]::GetFileName($sourceArchivePath))), (Join-Path $outputRoot ([System.IO.Path]::GetFileName($sourceArchivePath) + ".sha256")), (Join-Path $outputRoot "RELEASE-NOTES.md"), $stagingRoot) + $obsoleteInstallers) {
+    foreach ($target in @($bundlePath, "$bundlePath.sha256", (Join-Path $outputRoot $archiveName), (Join-Path $outputRoot "$archiveName.sha256"), (Join-Path $outputRoot ([System.IO.Path]::GetFileName($manifestPath))), (Join-Path $outputRoot ([System.IO.Path]::GetFileName($sourceArchivePath))), (Join-Path $outputRoot ([System.IO.Path]::GetFileName($sourceArchivePath) + ".sha256")), (Join-Path $outputRoot "RELEASE-NOTES.md")) + $obsoleteInstallers) {
         if (Test-Path -LiteralPath $target) {
             if (-not $Force) { throw "Release output already exists; use -Force to replace it: $target" }
             Remove-ReleasePath $target $outputRoot
         }
     }
 
+    $stagingRoot = Join-Path $outputRoot ".bundle-staging-$([guid]::NewGuid().ToString('N'))"
     New-Item -ItemType Directory -Path $stagingRoot | Out-Null
-    $uploadFolder = Join-Path $stagingRoot 'xroute'
-    New-Item -ItemType Directory -Path $uploadFolder | Out-Null
-    Copy-Item -LiteralPath $archivePath, $archiveChecksumPath, $manifestPath -Destination $uploadFolder
-    Copy-Item -LiteralPath $installerPath -Destination (Join-Path $uploadFolder 'setup.rsc')
-    Copy-Item -LiteralPath $routerOSScripts -Destination (Join-Path $stagingRoot "routeros") -Recurse
-    Copy-Item -LiteralPath (Join-Path $projectRoot "docs/INSTALL.md") -Destination $stagingRoot
-    Copy-Item -LiteralPath (Join-Path $projectRoot "docs/INSTALL-RU.md") -Destination $stagingRoot
-    Copy-Item -LiteralPath (Join-Path $projectRoot "LICENSE") -Destination $stagingRoot
-    Compress-Archive -Path (Join-Path $stagingRoot "*") -DestinationPath $bundlePath -CompressionLevel Optimal
-    Remove-ReleasePath $stagingRoot $outputRoot
+    try {
+        $bundleContents = Join-Path $stagingRoot 'contents'
+        $uploadFolder = Join-Path $bundleContents 'xroute'
+        New-Item -ItemType Directory -Path $bundleContents, $uploadFolder | Out-Null
+        Copy-Item -LiteralPath $archivePath, $archiveChecksumPath, $manifestPath -Destination $uploadFolder
+        Copy-Item -LiteralPath $installerPath -Destination (Join-Path $uploadFolder 'setup.rsc')
+        Copy-Item -LiteralPath $routerOSScripts -Destination (Join-Path $bundleContents "routeros") -Recurse
+        Copy-Item -LiteralPath (Join-Path $projectRoot "docs/INSTALL.md") -Destination $bundleContents
+        Copy-Item -LiteralPath (Join-Path $projectRoot "docs/INSTALL-RU.md") -Destination $bundleContents
+        Copy-Item -LiteralPath (Join-Path $projectRoot "LICENSE") -Destination $bundleContents
+        $temporaryBundle = Join-Path $stagingRoot $bundleName
+        Compress-Archive -Path (Join-Path $bundleContents "*") -DestinationPath $temporaryBundle -CompressionLevel Optimal
+        Move-Item -LiteralPath $temporaryBundle -Destination $bundlePath
+    } finally {
+        Remove-ReleasePath $stagingRoot $outputRoot
+    }
 
     Copy-Item -LiteralPath $archivePath, $archiveChecksumPath, $manifestPath, $sourceArchivePath -Destination $outputRoot
     Copy-Item -LiteralPath (Join-Path $projectRoot "docs/releases/$version.md") -Destination (Join-Path $outputRoot "RELEASE-NOTES.md")

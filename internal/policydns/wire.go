@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 
+	"github.com/miekg/dns"
 	"golang.org/x/net/dns/dnsmessage"
 )
 
@@ -11,6 +12,72 @@ import (
 // response of its own, including when the rest of its header is incomplete.
 func dnsResponsePacket(message []byte) bool {
 	return len(message) >= 3 && message[2]&0x80 != 0
+}
+
+// Read the EDNS header without unpacking or copying the client options. This
+// also runs on the overload path, before a query worker becomes available.
+func requestEDNS(query []byte) (dnsmessage.ResourceHeader, bool) {
+	var opt dnsmessage.ResourceHeader
+	if len(query) < 12 || len(query) > maxDNSMessage || binary.BigEndian.Uint16(query[10:12]) == 0 {
+		return opt, false
+	}
+	var p dnsmessage.Parser
+	if _, err := p.Start(query); err != nil || p.SkipAllQuestions() != nil ||
+		p.SkipAllAnswers() != nil || p.SkipAllAuthorities() != nil {
+		return opt, false
+	}
+	found := false
+	for {
+		h, err := p.AdditionalHeader()
+		if err == dnsmessage.ErrSectionDone {
+			return opt, found
+		}
+		if err != nil || p.SkipAdditional() != nil {
+			return opt, false
+		}
+		if h.Type == dnsmessage.TypeOPT {
+			if found || h.Name.Length != 1 || h.Name.Data[0] != '.' || byte(h.TTL>>16) != 0 {
+				return opt, false
+			}
+			opt, found = h, true
+		}
+	}
+}
+
+// Only the downstream UDP exchange is size limited. Keep the upstream answer
+// intact so that TCP retries and other listeners can use the cached wire data.
+func udpClientAnswer(query, answer []byte) []byte {
+	if len(answer) <= dns.MinMsgSize {
+		return answer
+	}
+	opt, edns := requestEDNS(query)
+	// IPv4's maximum UDP payload is smaller than the largest DNS TCP frame.
+	limit := dns.MinMsgSize
+	if edns {
+		limit = min(max(dns.MinMsgSize, int(opt.Class)), 65507)
+	}
+	if len(answer) <= limit {
+		return answer
+	}
+	var original dns.Msg
+	if err := original.Unpack(answer); err != nil {
+		return dnsErrorReply(query, dns.RcodeServerFailure)
+	}
+	reply := dns.Msg{MsgHdr: original.MsgHdr, Question: original.Question}
+	reply.Truncated = true
+	if edns {
+		// Truncated EDNS replies carry an OPT, including the extended RCODE.
+		if upstreamOPT := original.IsEdns0(); upstreamOPT != nil {
+			reply.Extra = []dns.RR{&dns.OPT{Hdr: upstreamOPT.Hdr}}
+		} else {
+			reply.SetEdns0(uint16(limit), opt.TTL&0x8000 != 0)
+		}
+	}
+	wire, err := reply.Pack()
+	if err != nil {
+		return dnsErrorReply(query, dns.RcodeServerFailure)
+	}
+	return wire
 }
 
 // Walk every declared section without allocating resource records. In
@@ -37,12 +104,8 @@ func replayableDNSQuery(query []byte) bool {
 	if query[5] == 0 {
 		return true
 	}
-	var parser dnsmessage.Parser
-	if _, err := parser.Start(query); err != nil {
-		return false
-	}
-	question, err := parser.Question()
-	return err == nil && question.Type != 251 && question.Type != 252
+	_, qtype, _, ok := questionIdentity(query)
+	return ok && qtype != dns.TypeIXFR && qtype != dns.TypeAXFR
 }
 
 func truncatedDNSReply(query, response []byte) bool {
@@ -59,39 +122,6 @@ func truncatedDNSReply(query, response []byte) bool {
 	if questions != 1 || binary.BigEndian.Uint16(query[4:6]) != 1 {
 		return false
 	}
-	var q, a dnsmessage.Parser
-	if _, err := q.Start(query); err != nil {
-		return false
-	}
-	if _, err := a.Start(response); err != nil {
-		return false
-	}
-	want, err := q.Question()
-	if err != nil {
-		return false
-	}
-	got, err := a.Question()
 	// RR sections may be incomplete when TC is set; the question may not.
-	return err == nil && equalDNSName(&want.Name, &got.Name) &&
-		want.Type == got.Type && want.Class == got.Class
-}
-
-// RFC 4343 case-insensitivity applies to ASCII letters, not Unicode folding.
-func equalDNSName(a, b *dnsmessage.Name) bool {
-	if a.Length != b.Length {
-		return false
-	}
-	for i := 0; i < int(a.Length); i++ {
-		x, y := a.Data[i], b.Data[i]
-		if x >= 'A' && x <= 'Z' {
-			x += 'a' - 'A'
-		}
-		if y >= 'A' && y <= 'Z' {
-			y += 'a' - 'A'
-		}
-		if x != y {
-			return false
-		}
-	}
-	return true
+	return sameQuestionFields(query, response)
 }

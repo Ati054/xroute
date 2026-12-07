@@ -6,6 +6,86 @@ import (
 	"testing"
 )
 
+func TestPolicySubscriptionNameFilter(t *testing.T) {
+	filter := map[string]any{"id": "filter", "name_include": `"Berlin" | DAM، ⚡`, "name_exclude": "test, backup"}
+	policy := map[string]any{"node_groups": []any{filter}, "selection_order": []string{"group:filter"}}
+	nodes := []map[string]any{
+		{"id": "exact", "label": "BERLIN", "subscription_id": "feed"},
+		{"id": "not-exact", "label": "Berlin 2", "subscription_id": "feed"},
+		{"id": "part", "label": "Amsterdam", "subscription_id": "feed"},
+		{"id": "excluded", "label": "Amsterdam testing", "subscription_id": "feed"},
+		{"id": "separate", "label": "Berlin", "subscription_id": "server", "source_type": "standalone-server"},
+		{"id": "disabled", "label": "⚡️ France", "subscription_id": "feed", "enabled": false},
+	}
+	assertMembers := func(want ...string) {
+		t.Helper()
+		got := policyCandidateGroups(policy, nodes)
+		if len(want) == 0 && len(got) == 0 {
+			return
+		}
+		if len(got) != 1 || !reflect.DeepEqual(got[0].Members, want) {
+			t.Fatalf("members = %+v, want %v", got, want)
+		}
+	}
+	assertMembers("exact", "part")
+	nodes = append(nodes, map[string]any{"id": "refresh", "label": "⚡️ France", "subscription_id": "next-feed"})
+	assertMembers("exact", "part", "refresh")
+	filter["name_include"] = ""
+	assertMembers("exact", "not-exact", "part", "refresh")
+	filter["name_include"] = `"broken`
+	assertMembers()
+}
+
+func TestStandaloneServerRequiresAnExplicitLocationSelector(t *testing.T) {
+	server := map[string]any{
+		"id": "office", "source_type": "standalone-server", "subscription_id": "office",
+		"country": "DE", "city": "Berlin", "selection_key": "1111111111111111",
+	}
+	feed := map[string]any{
+		"id": "provider-berlin", "subscription_id": "provider", "country": "DE",
+		"city": "Berlin", "selection_key": "2222222222222222",
+	}
+	policy := map[string]any{"node_groups": []any{map[string]any{"id": "all", "subscription_ids": []any{"*"}}}}
+	for _, token := range []string{"region:europe", "country:DE", "city:DE:Berlin", "group:all"} {
+		policy["selection_order"] = []any{token}
+		got := policyCandidateGroups(policy, []map[string]any{server, feed})
+		if len(got) != 1 || !reflect.DeepEqual(got[0].Members, []string{"provider-berlin"}) {
+			t.Errorf("%s matched %+v, want only the provider node", token, got)
+		}
+	}
+	policy["selection_order"] = []any{"location:1111111111111111"}
+	got := policyCandidateGroups(policy, []map[string]any{server, feed})
+	if len(got) != 1 || !reflect.DeepEqual(got[0].Members, []string{"office"}) {
+		t.Errorf("explicit selection matched %+v, want only the standalone server", got)
+	}
+}
+
+func TestPolicySubscriptionProtocolFilterMatchesDisplayedAndUnderlyingProtocols(t *testing.T) {
+	filter := map[string]any{"id": "filter", "name_include": ""}
+	policy := map[string]any{"node_groups": []any{filter}, "selection_order": []string{"group:filter"}}
+	nodes := []map[string]any{
+		{"id": "tls", "protocol": "vless", "subscription_id": "feed"},
+		{"id": "catalog-reality", "protocol": "vless", "display_protocol": "reality", "subscription_id": "feed"},
+		{"id": "legacy-reality", "protocol": "vless", "tls": map[string]any{"reality": map[string]any{"enabled": true}}, "subscription_id": "feed"},
+		{"id": "legacy-empty-reality", "protocol": "vless", "tls": map[string]any{"reality": map[string]any{}}, "subscription_id": "feed"},
+		{"id": "disabled-reality", "protocol": "vless", "tls": map[string]any{"reality": map[string]any{"enabled": false}}, "subscription_id": "feed"},
+		{"id": "other", "protocol": "hysteria2", "subscription_id": "feed"},
+	}
+	for _, test := range []struct {
+		protocol string
+		members  []string
+	}{
+		{"vless", []string{"tls", "catalog-reality", "legacy-reality", "legacy-empty-reality", "disabled-reality"}},
+		{"reality", []string{"catalog-reality", "legacy-reality", "legacy-empty-reality"}},
+	} {
+		filter["protocols"] = []string{test.protocol}
+		groups := policyCandidateGroups(policy, nodes)
+		if len(groups) != 1 || !reflect.DeepEqual(groups[0].Members, test.members) {
+			t.Errorf("%s selected %+v, want %v", test.protocol, groups, test.members)
+		}
+	}
+}
+
 func TestBuildXrayOutboundSourceIncludesReverseWireGuardAndCurrentPolicy(t *testing.T) {
 	secrets := map[string]string{"node/de": "uuid-de", "node/hy": "hy-pass", "node/obfs": "obfs-pass"}
 	read := func(reference string) (string, error) { return secrets[reference], nil }

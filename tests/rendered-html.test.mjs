@@ -458,8 +458,9 @@ test("ships without starter artifacts and encodes the outage policy", async () =
   assert.doesNotMatch(addDialogSource, /placeholder="Телефон/);
   assert.match(css, /\.router-source-option > \.router-source-copy \{[\s\S]*?display: flex;[\s\S]*?white-space: nowrap;/);
   assert.match(css, /\.router-source-option > \.router-source-copy > span::before \{[\s\S]*?content: "·";/);
-  assert.match(page, /<strong>Reverse VLESS<\/strong>/);
-  assert.match(page, /<strong>WireGuard<\/strong>/);
+  assert.match(subscriptionPickerSource, /"extra-reverse", "Reverse VLESS"/);
+  assert.match(subscriptionPickerSource, /"extra-wireguard", "WireGuard"/);
+  assert.match(subscriptionPickerSource, /"extra-imported", "Группы из подписок"/);
   assert.match(page, /service-pack-remove/);
   assert.match(page, /Вернуть скрытые карточки/);
   assert.doesNotMatch(policyDialogSource, /name="exception_domains"/);
@@ -471,9 +472,9 @@ test("ships without starter artifacts and encodes the outage policy", async () =
   assert.match(policyDialogSource, /direct_domains:\s*pinpointDomains/);
   assert.match(policyDialogSource, /destinationLabel=\{trafficMode ===/);
   assert.doesNotMatch(page, /<code title=\{policy\.key\}>\{policy\.key\}<\/code>/);
-  assert.match(page, /Добавить подписку/);
+  assert.match(page, /Добавить источник/);
   assert.match(page, /subscription-url-input/);
-  assert.match(page, /wrap="off"/);
+  assert.match(page, /<input\s+name="url"[\s\S]*?className="subscription-url-input"/);
   assert.match(page, /Настроить устройство/);
   assert.doesNotMatch(page, /Быстрый старт/);
   assert.doesNotMatch(page, /Последняя операция получена/);
@@ -580,10 +581,8 @@ test("ships without starter artifacts and encodes the outage policy", async () =
   assert.match(page, /id: "wan-vpn", label: "WAN → VPN", direct: true, vpn: true/);
   assert.match(page, /id: "wan", label: "WAN", direct: true, vpn: false/);
   assert.match(page, /id: "vpn", label: "VPN", direct: false, vpn: true/);
-  assert.match(page, /label="Рабочие каналы" checked=\{refreshViaActiveOutbounds\}/);
-  assert.match(page, /label="Резервные VLESS"/);
-  assert.match(page, /Независимые VLESS/);
-  assert.match(page, /subscription-reserves/);
+  assert.doesNotMatch(page, /label="(?:Рабочие каналы|Резервные VLESS)"/);
+  assert.doesNotMatch(page, /Независимые VLESS|subscription-reserve-panel/);
   assert.match(page, /DNS по маршруту/);
   assert.match(page, /Яндекс DNS/);
   assert.doesNotMatch(page, /MikroTik \/ провайдер/);

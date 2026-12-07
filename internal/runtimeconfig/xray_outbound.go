@@ -71,6 +71,12 @@ func ConvertXrayOutbounds(
 			continue
 		}
 		switch kind {
+		case "xray-subscription":
+			definition := objectValue(value["definition"])
+			if textValue(definition["tag"]) != tag || CheckXraySubscriptionOutbound(definition) != nil {
+				return XrayOutboundSet{}, errXraySubscriptionOutbound
+			}
+			result.Outbounds = append(result.Outbounds, definition)
 		case "selector":
 			members, err := flattenXraySelector(tag, selectors, nil)
 			if err != nil {
@@ -150,8 +156,22 @@ func ConvertXrayOutbounds(
 				}
 				stream["tlsSettings"] = tlsSettings
 			}
+			mask := map[string]any{}
+			var udpMasks []any
+			if hop := objectValue(value["udp_hop"]); len(hop) != 0 {
+				ports := textValue(hop["remote_ports"])
+				udp, err := HysteriaOutboundHopMask(ports, textValue(hop["interval"]))
+				_, firstPort, portErr := NormalizeHysteriaOutboundPorts(ports)
+				if err != nil || portErr != nil || firstPort != port {
+					return XrayOutboundSet{}, fmt.Errorf("selected Hysteria 2 outbound %q has an invalid UDP hopping configuration", tag)
+				}
+				udpMasks = append(udpMasks, udp)
+			}
 			if obfs := objectValue(value["obfs"]); textValue(obfs["type"]) == "salamander" {
-				stream["finalmask"] = salamanderMask(textValue(obfs["password"]))
+				udpMasks = append(udpMasks, salamanderMask(textValue(obfs["password"]))["udp"].([]any)...)
+			}
+			if len(udpMasks) != 0 {
+				mask["udp"] = udpMasks
 			}
 			quic := map[string]any{}
 			for source, target := range map[string]string{"up_mbps": "brutalUp", "down_mbps": "brutalDown"} {
@@ -167,11 +187,9 @@ func ConvertXrayOutbounds(
 				}
 			}
 			if len(quic) != 0 {
-				mask := objectValue(stream["finalmask"])
-				if mask == nil {
-					mask = map[string]any{}
-				}
 				mask["quicParams"] = quic
+			}
+			if len(mask) != 0 {
 				stream["finalmask"] = mask
 			}
 			result.Outbounds = append(result.Outbounds, map[string]any{

@@ -1,12 +1,18 @@
 # Changelog
 
+## 1.7.9
+
+- Import subscriptions from URLs or files, and add individual servers from proxy links.
+- Import supported Xray, Mihomo, sing-box, Outline and WireGuard profiles. Select compatible provider groups directly in a routing policy.
+- Preview and filter subscription nodes by name, source, country or protocol when editing a routing policy.
+- Import ready-to-use Google Drive XDRIVE profiles. Consumer WARP can retry a timed-out or refused HTTP/3 connection on UDP 8443.
+
 ## 1.7.8
 
-- Upload large recovery archives through the panel. The panel checks for duplicates before sending the file.
-- Reconcile container memory changes after restart so pending operations can clear without opening Settings.
-- Allow WireGuard and Reverse VLESS in routing policies without a provider subscription.
-- Apply changes to a policy without LAN clients while its outbound is blocked. Policies serving LAN clients still require a working outbound.
-- Include manually configured internal subnets in remote client access and hide transport subnets.
+- Accept `.sbgw` backups over 2 MiB and check for duplicates before upload.
+- Clear completed memory-limit changes after the container restarts.
+- Add WireGuard and Reverse VLESS to routing policies without a provider subscription. Policies with no LAN clients can be applied while their outbound is blocked.
+- Include manually added internal subnets in remote client access and exclude ignored networks and container links.
 
 ## 1.7.7
 

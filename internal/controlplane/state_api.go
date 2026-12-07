@@ -333,6 +333,11 @@ func (server *Server) status(response http.ResponseWriter, request *http.Request
 		return
 	}
 	if request.URL.Query().Get("view") == "subscriptions" {
+		draft, err := server.getDraft()
+		if err != nil {
+			server.internalStateError(response, request, err)
+			return
+		}
 		state, err := server.repository.subscriptionMetadata()
 		if err != nil {
 			server.internalStateError(response, request, err)
@@ -340,8 +345,16 @@ func (server *Server) status(response http.ResponseWriter, request *http.Request
 		}
 		compact := make(map[string]any, len(state))
 		for id, raw := range state {
+			if strings.HasPrefix(id, standaloneInventoryPrefix) {
+				continue
+			}
 			item, _ := raw.(map[string]any)
 			compact[id] = map[string]any{"provider": valueOrEmpty(item["provider"]), "refreshed_at": item["refreshed_at"]}
+		}
+		for _, subscription := range objects(draft["subscriptions"]) {
+			if item, ok := state[standaloneInventoryKey(subscription)].(map[string]any); ok {
+				compact[subscriptionText(subscription["id"])] = map[string]any{"provider": valueOrEmpty(item["provider"]), "refreshed_at": item["refreshed_at"]}
+			}
 		}
 		server.writeJSON(response, http.StatusOK, map[string]any{"subscriptions": compact})
 		return

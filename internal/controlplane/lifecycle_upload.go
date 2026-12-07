@@ -13,7 +13,6 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	"runtime"
 	"strconv"
 	"strings"
 	"time"
@@ -27,6 +26,7 @@ const (
 	defaultMaxImageUploadBytes = int64(2 << 30)
 	maxImageMetadataBytes      = int64(4 << 20)
 	maxImageJSONFiles          = 16
+	lifecycleIncomingImage     = ".xroute-image.incoming"
 )
 
 var (
@@ -109,6 +109,11 @@ func (server *Server) uploadLifecycleImage(response http.ResponseWriter, request
 	}
 	server.lifecycleMu.Lock()
 	defer server.lifecycleMu.Unlock()
+	lease := server.acquireImageUploadLease(response, request)
+	if lease == nil {
+		return
+	}
+	defer lease.Close()
 	config, err := server.getDraft()
 	if err != nil {
 		server.internalStateError(response, request, err)
@@ -134,7 +139,11 @@ func (server *Server) uploadLifecycleImage(response http.ResponseWriter, request
 		server.internalStateError(response, request, err)
 		return
 	}
-	temporary, err := os.CreateTemp(uploadRoot, ".upload-*.tmp")
+	if err := syncParentDirectory(uploadRoot); err != nil {
+		server.internalStateError(response, request, err)
+		return
+	}
+	temporary, err := openLifecycleIncoming(uploadRoot)
 	if err != nil {
 		server.internalStateError(response, request, err)
 		return
@@ -174,20 +183,17 @@ func (server *Server) uploadLifecycleImage(response http.ResponseWriter, request
 	}
 	finalName := managedidentity.Literal("xroute-upload-") + digest[:16] + ".tar"
 	finalPath := filepath.Join(uploadRoot, finalName)
-	if err := replaceRegularFile(temporaryPath, finalPath); err != nil {
-		server.internalStateError(response, request, err)
-		return
-	}
-	removed, err := pruneLifecycleUploads(uploadRoot, finalName)
-	if err != nil {
-		server.internalStateError(response, request, err)
-		return
-	}
 	routerOSPath := storageRoot + "/data/lifecycle-uploads/" + finalName
 	verification := map[string]any{"images": map[string]any{routerOSPath: map[string]any{
 		"sha256": digest, "size_bytes": size, "version": version, "architecture": capability.Architecture, "catalog_schema": capability.CatalogSchema, "verified_at": server.now().UTC().Format(time.RFC3339Nano),
 	}}}
-	if err := server.repository.saveAuxiliary("lifecycle-image-verifications", verification); err != nil {
+	removed, err := publishLifecycleUpload(temporaryPath, finalPath, func() error {
+		if err := server.repository.saveAuxiliary("lifecycle-image-verifications", verification); err != nil {
+			return err
+		}
+		return syncParentDirectory(filepath.Join(server.repository.root, "lifecycle-image-verifications.json"))
+	})
+	if err != nil {
 		server.internalStateError(response, request, err)
 		return
 	}
@@ -313,15 +319,68 @@ func validateLifecycleStorageRoot(value string) (string, error) {
 	return routeros.ValidateStorageRoot(value, true)
 }
 
+// The lease covers the upload and scheduling across all cooperating processes.
+// The kernel releases it when the process exits, including an unclean exit.
+func (server *Server) acquireImageUploadLease(response http.ResponseWriter, request *http.Request) *os.File {
+	if err := os.MkdirAll(server.opts.DataDir, 0700); err != nil {
+		server.internalStateError(response, request, err)
+		return nil
+	}
+	path := filepath.Join(server.opts.DataDir, ".xroute-image-upload.lock")
+	file, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0600)
+	if err != nil {
+		server.internalStateError(response, request, err)
+		return nil
+	}
+	busy, err := tryImageUploadLock(file)
+	if err != nil || busy {
+		file.Close()
+		if busy {
+			server.writeErrorResponse(response, request, http.StatusConflict, "state_mutation_in_progress", "Another image upload or update is in progress.")
+		} else {
+			server.internalStateError(response, request, err)
+		}
+		return nil
+	}
+	return file
+}
+
+// Only this reserved name is owned by the lease holder. Older random temp
+// names may still be open in an older process which did not acquire the lease.
+func openLifecycleIncoming(root string) (*os.File, error) {
+	path := filepath.Join(root, lifecycleIncomingImage)
+	if info, err := os.Lstat(path); err == nil {
+		if !info.Mode().IsRegular() {
+			return nil, errors.New("image staging path is not a regular file")
+		}
+		if err := os.Remove(path); err != nil {
+			return nil, err
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return nil, err
+	}
+	return os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0600)
+}
+
+func publishLifecycleUpload(source, destination string, saveReceipt func() error) (int, error) {
+	if err := replaceRegularFile(source, destination); err != nil {
+		return 0, err
+	}
+	if err := syncParentDirectory(destination); err != nil {
+		return 0, err
+	}
+	// Either the previous receipt or the new receipt can survive a failed
+	// directory sync. Keep both archives until publication is confirmed.
+	if err := saveReceipt(); err != nil {
+		return 0, err
+	}
+	return pruneLifecycleUploads(filepath.Dir(destination), filepath.Base(destination))
+}
+
 func replaceRegularFile(source, destination string) error {
 	if info, err := os.Lstat(destination); err == nil {
 		if !info.Mode().IsRegular() || info.Mode()&os.ModeSymlink != 0 {
 			return errors.New("verified image destination is not a regular file")
-		}
-		if runtime.GOOS == "windows" {
-			if err := os.Remove(destination); err != nil {
-				return err
-			}
 		}
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return err

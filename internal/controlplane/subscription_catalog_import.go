@@ -10,10 +10,12 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"time"
 
+	"github.com/Ati054/xroute/internal/runtimeconfig"
 	"github.com/Ati054/xroute/internal/subscriptioncatalog"
 )
 
@@ -32,6 +34,7 @@ func (failure subscriptionCatalogPublicationUnconfirmed) Unwrap() error { return
 // replacement holds the configuration lock. Both the old and applied identity
 // generations are checked again before publishing a completed new generation.
 type subscriptionCatalogBase struct {
+	entryKey         string
 	entry            map[string]any
 	entryRevision    string
 	activeRevision   string
@@ -43,13 +46,18 @@ type subscriptionCatalogBase struct {
 	previousRows     []map[string]any
 }
 
-func (server *Server) subscriptionCatalogBase(id string) (subscriptionCatalogBase, error) {
+func (server *Server) subscriptionCatalogBase(subscription map[string]any, createStandalone bool) (subscriptionCatalogBase, error) {
 	var result subscriptionCatalogBase
+	id := subscriptionText(subscription["id"])
 	state, err := server.repository.auxiliary("subscription-nodes")
 	if err != nil {
 		return result, err
 	}
-	result.entry, _ = state[id].(map[string]any)
+	result.entryKey = subscriptionInventoryKey(state, subscription)
+	if createStandalone {
+		result.entryKey = standaloneInventoryKey(subscription)
+	}
+	result.entry, _ = state[result.entryKey].(map[string]any)
 	result.entryRevision, err = revisionFor(result.entry)
 	if err != nil {
 		return result, err
@@ -121,7 +129,7 @@ func (server *Server) catalogScratch() (string, func(), error) {
 	return path, func() { _ = os.RemoveAll(path) }, nil
 }
 
-func subscriptionCatalogRecord(subscription, source map[string]any, secrets map[string]string) (subscriptioncatalog.Record, error) {
+func subscriptionCatalogRecord(subscription, source map[string]any, secrets map[string]string, serverSelectionKey string) (subscriptioncatalog.Record, error) {
 	var record subscriptioncatalog.Record
 	node := cloneJSONObject(source)
 	if secrets == nil {
@@ -130,6 +138,8 @@ func subscriptionCatalogRecord(subscription, source map[string]any, secrets map[
 			{"_uuid", "uuid_secret_ref", "@catalog:uuid"},
 			{"_password", "password_secret_ref", "@catalog:password"},
 			{"_obfs_password", "obfs_password_secret_ref", "@catalog:obfs-password"},
+			{"_native_xray", "native_xray_secret_ref", "@catalog:native-xray"},
+			{"_native_user", "native_user_secret_ref", "@catalog:native-user"},
 		} {
 			if value, ok := node[field.input].(string); ok && value != "" {
 				secrets[field.marker] = value
@@ -165,8 +175,15 @@ func subscriptionCatalogRecord(subscription, source map[string]any, secrets map[
 		"legacy_selection_key":   scopedSubscriptionLocation(id, subscriptionText(node["location_key"]), subscriptionNodeProtocol(node)),
 		"definition_fingerprint": fingerprint,
 	}
+	if subscription["source_kind"] == "server" {
+		key := stringDefault(serverSelectionKey, scopedSubscriptionLocation(id, subscriptionText(subscription["file_source_id"]), "server"))
+		metadata["server_selection_key"], metadata["selection_key"] = key, key
+	}
 	if subscriptionNodeProtocol(node) == "reality" {
 		metadata["tls"] = map[string]any{"reality": map[string]any{"enabled": true}}
+	}
+	if groups := subscriptionProviderGroupMetadata(id, node["_provider_groups"]); len(groups) != 0 {
+		metadata["provider_groups"] = groups
 	}
 	record.Node, err = canonicalJSON(node)
 	if err == nil {
@@ -178,23 +195,126 @@ func subscriptionCatalogRecord(subscription, source map[string]any, secrets map[
 	return record, err
 }
 
-func (server *Server) buildRawSubscriptionCatalog(ctx context.Context, subscription map[string]any, body []byte, maxNodes int, root string) (subscriptioncatalog.Ref, error) {
+type stagedSubscriptionNode struct {
+	record   subscriptioncatalog.Record
+	outbound json.RawMessage
+	groups   []any
+}
+
+// Accept the batch in its original order, isolating rejected outbounds only
+// when Xray actually validates the file and rejects its configuration.
+func validateSubscriptionOutbounds(batch []stagedSubscriptionNode, validate func([]json.RawMessage) error) error {
+	outbounds := make([]json.RawMessage, 0, len(batch))
+	for _, entry := range batch {
+		if len(entry.outbound) != 0 {
+			outbounds = append(outbounds, entry.outbound)
+		}
+	}
+	if len(outbounds) == 0 {
+		return nil
+	}
+	return validate(outbounds)
+}
+
+func validateSubscriptionBatch(batch []stagedSubscriptionNode, remainingSplits *int, validate func([]json.RawMessage) error, accept func(stagedSubscriptionNode), reject func(stagedSubscriptionNode)) error {
+	if err := validateSubscriptionOutbounds(batch, validate); err != nil {
+		if !errors.Is(err, errInvalidSubscriptionOutbound) {
+			return err
+		}
+		if len(batch) == 1 {
+			reject(batch[0])
+			return nil
+		}
+		if *remainingSplits <= 0 {
+			return err
+		}
+		*remainingSplits -= 1
+		middle := len(batch) / 2
+		if err := validateSubscriptionBatch(batch[:middle], remainingSplits, validate, accept, reject); err != nil {
+			return err
+		}
+		return validateSubscriptionBatch(batch[middle:], remainingSplits, validate, accept, reject)
+	}
+	for _, entry := range batch {
+		accept(entry)
+	}
+	return nil
+}
+
+func (server *Server) buildRawSubscriptionCatalog(ctx context.Context, subscription map[string]any, body []byte, maxNodes int, root string, rejectedGroups map[string]bool) (subscriptioncatalog.Ref, subscriptionWalkStats, error) {
 	builder, err := subscriptioncatalog.NewBuilder(root, subscriptioncatalog.DefaultLimits())
 	if err != nil {
-		return subscriptioncatalog.Ref{}, err
+		return subscriptioncatalog.Ref{}, subscriptionWalkStats{}, err
 	}
 	defer builder.Abort()
-	_, err = walkProxySubscription(ctx, body, subscriptionWalkOptions{MaxNodes: maxNodes, MaxBytes: defaultSubscriptionBytes, MaxLineBytes: 64 << 10, MaxIndexBytes: 64 << 20}, func(node map[string]any) error {
-		record, err := subscriptionCatalogRecord(subscription, node, nil)
+	native, _ := server.runtime.(*nativeRuntime)
+	batch := make([]stagedSubscriptionNode, 0, 32)
+	remainingSplits, accepted, rejected := 128, 0, 0
+	flush := func() error {
+		validate := func(outbounds []json.RawMessage) error {
+			return native.validateXraySubscriptionBatch(ctx, root, outbounds)
+		}
+		kept := make([]stagedSubscriptionNode, 0, len(batch))
+		before := remainingSplits
+		err := validateSubscriptionBatch(batch, &remainingSplits, validate, func(entry stagedSubscriptionNode) {
+			kept = append(kept, entry)
+		}, func(entry stagedSubscriptionNode) {
+			rejected++
+			for _, group := range entry.groups {
+				rejectedGroups[subscriptionText(subscriptionObject(group)["name"])] = true
+			}
+		})
 		if err != nil {
 			return err
 		}
-		return builder.Append(ctx, record)
-	})
-	if err != nil {
-		return subscriptioncatalog.Ref{}, err
+		// Isolated checks alone cannot prove that the accepted definitions
+		// still form a valid configuration together.
+		if remainingSplits != before {
+			if err := validateSubscriptionOutbounds(kept, validate); err != nil {
+				return err
+			}
+		}
+		for _, entry := range kept {
+			if err := builder.Append(ctx, entry.record); err != nil {
+				return err
+			}
+			accepted++
+		}
+		clear(batch)
+		batch = batch[:0]
+		return nil
 	}
-	return builder.Seal(ctx)
+	stats, err := walkProxySubscription(ctx, body, subscriptionWalkOptions{MaxNodes: maxNodes, MaxBytes: defaultSubscriptionBytes, MaxLineBytes: 64 << 10, MaxIndexBytes: 64 << 20}, func(node map[string]any) error {
+		record, err := subscriptionCatalogRecord(subscription, node, nil, "")
+		if err != nil {
+			return err
+		}
+		entry := stagedSubscriptionNode{record: record, groups: collectionArray(node["_provider_groups"])}
+		if native != nil && node["_native_xray"] != nil {
+			outbound, err := runtimeconfig.RenderCatalogOutbound(record)
+			if err != nil {
+				return err
+			}
+			entry.outbound = outbound
+		}
+		batch = append(batch, entry)
+		if len(batch) == cap(batch) {
+			return flush()
+		}
+		return nil
+	})
+	if err == nil {
+		err = flush()
+	}
+	stats.SkippedNodes += rejected
+	if err != nil {
+		return subscriptioncatalog.Ref{}, stats, err
+	}
+	if accepted == 0 && rejected > 0 {
+		return subscriptioncatalog.Ref{}, stats, errInvalidSubscriptionOutbound
+	}
+	ref, err := builder.Seal(ctx)
+	return ref, stats, err
 }
 
 // Legacy sources are bounded by the old import ceiling. New generations use
@@ -244,7 +364,7 @@ func (server *Server) openPreviousSubscriptionCatalog(ctx context.Context, subsc
 			}
 			node["id"] = baseID
 		}
-		record, err := subscriptionCatalogRecord(subscription, node, map[string]string{})
+		record, err := subscriptionCatalogRecord(subscription, node, map[string]string{}, "")
 		if err != nil {
 			return nil, nil, err
 		}
@@ -340,7 +460,38 @@ func previousSubscriptionIdentity(ctx context.Context, old, applied subscription
 	return result, nil
 }
 
-func (server *Server) reconcileSubscriptionCatalog(ctx context.Context, subscription map[string]any, raw *subscriptioncatalog.Reader, old, applied *subscriptioncatalog.Reader) (subscriptioncatalog.Ref, error) {
+func previousServerSelectionKey(ctx context.Context, readers ...*subscriptioncatalog.Reader) (string, error) {
+	for _, reader := range readers {
+		if reader == nil {
+			continue
+		}
+		var key string
+		if err := reader.WalkMetadata(ctx, func(row subscriptioncatalog.MetadataRecord) error {
+			var metadata map[string]any
+			if key != "" || json.Unmarshal(row.Data, &metadata) != nil {
+				return errors.New("invalid standalone server catalog metadata")
+			}
+			key = subscriptionText(metadata["selection_key"])
+			if decoded, err := hex.DecodeString(key); err != nil || len(decoded) != 8 {
+				return errors.New("invalid standalone server selection key")
+			}
+			return nil
+		}); err != nil || key != "" {
+			return key, err
+		}
+	}
+	return "", nil
+}
+
+func (server *Server) reconcileSubscriptionCatalog(ctx context.Context, subscription map[string]any, raw *subscriptioncatalog.Reader, old, applied *subscriptioncatalog.Reader, rejectedGroups map[string]bool) (subscriptioncatalog.Ref, error) {
+	var serverSelectionKey string
+	if subscription["source_kind"] == "server" {
+		var err error
+		serverSelectionKey, err = previousServerSelectionKey(ctx, old, applied)
+		if err != nil {
+			return subscriptioncatalog.Ref{}, err
+		}
+	}
 	oldLookup, closeOldLookup, err := subscriptionBulkIdentityLookup(old)
 	if err != nil {
 		return subscriptioncatalog.Ref{}, err
@@ -362,6 +513,11 @@ func (server *Server) reconcileSubscriptionCatalog(ctx context.Context, subscrip
 		var secrets map[string]string
 		if json.Unmarshal(record.Node, &node) != nil || json.Unmarshal(record.Secrets, &secrets) != nil {
 			return errors.New("invalid staged subscription node")
+		}
+		if groups := collectionArray(node["_provider_groups"]); len(rejectedGroups) != 0 && len(groups) != 0 {
+			node["_provider_groups"] = slices.DeleteFunc(groups, func(group any) bool {
+				return rejectedGroups[subscriptionText(subscriptionObject(group)["name"])]
+			})
 		}
 		previous, err := previousSubscriptionIdentity(ctx, oldLookup, appliedLookup, subscriptioncatalog.Stable, record.Stable)
 		if err != nil {
@@ -402,7 +558,7 @@ func (server *Server) reconcileSubscriptionCatalog(ctx context.Context, subscrip
 			}
 			node["id"] = fmt.Sprintf("%s-%d", base, suffix)
 		}
-		final, err := subscriptionCatalogRecord(subscription, node, secrets)
+		final, err := subscriptionCatalogRecord(subscription, node, secrets, serverSelectionKey)
 		if err != nil {
 			return err
 		}
@@ -414,7 +570,7 @@ func (server *Server) reconcileSubscriptionCatalog(ctx context.Context, subscrip
 	return builder.Seal(ctx)
 }
 
-func (server *Server) commitSubscriptionCatalog(ctx context.Context, subscription map[string]any, fingerprint string, ref subscriptioncatalog.Ref, base subscriptionCatalogBase, headers http.Header, channel subscriptionRefreshChannel) (map[string]any, error) {
+func (server *Server) commitSubscriptionCatalog(ctx context.Context, subscription map[string]any, fingerprint string, ref subscriptioncatalog.Ref, base subscriptionCatalogBase, headers http.Header, channel subscriptionRefreshChannel, createStandalone bool) (map[string]any, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -430,7 +586,15 @@ func (server *Server) commitSubscriptionCatalog(ctx context.Context, subscriptio
 	server.configMu.Lock()
 	defer server.configMu.Unlock()
 	id := subscriptionText(subscription["id"])
-	if guard, _ := ctx.Value(subscriptionCatalogDraftGuardKey{}).(string); guard != "" {
+	var newDraft map[string]any
+	if createStandalone {
+		var result map[string]any
+		var err error
+		newDraft, result, err = server.prepareStandaloneDraft(ctx, subscription, fingerprint)
+		if err != nil || result != nil {
+			return result, err
+		}
+	} else if guard, _ := ctx.Value(subscriptionCatalogDraftGuardKey{}).(string); guard != "" {
 		draft, err := server.getDraft()
 		if err != nil {
 			return nil, err
@@ -439,7 +603,7 @@ func (server *Server) commitSubscriptionCatalog(ctx context.Context, subscriptio
 		for _, item := range collectionArray(draft["subscriptions"]) {
 			current, _ := item.(map[string]any)
 			if subscriptionText(current["id"]) == id {
-				matched = mustSubscriptionSourceRevision(current) == guard
+				matched = mustSubscriptionSettingsRevision(current) == guard
 				break
 			}
 		}
@@ -456,17 +620,19 @@ func (server *Server) commitSubscriptionCatalog(ctx context.Context, subscriptio
 	}
 	// Admission is checked before the potentially slow compatibility snapshot;
 	// the existing source/active/snapshot checks below run again after it.
-	if err := server.subscriptionCatalogCompatibilityAdmission(id, base); err != nil {
+	if err := server.subscriptionCatalogCompatibilityAdmission(base); err != nil {
 		return nil, err
 	}
-	if err := server.ensureSubscriptionCatalogCompatibility(ctx, base.activeConfig); err != nil {
-		return nil, err
+	if !channel.unchanged {
+		if err := server.ensureSubscriptionCatalogCompatibility(ctx, base.activeConfig); err != nil {
+			return nil, err
+		}
 	}
 	state, err := server.repository.auxiliary("subscription-nodes")
 	if err != nil {
 		return nil, err
 	}
-	current, _ := state[id].(map[string]any)
+	current, _ := state[base.entryKey].(map[string]any)
 	revision, err := revisionFor(current)
 	if err != nil || revision != base.entryRevision {
 		return nil, errSubscriptionCommitBusy
@@ -492,7 +658,7 @@ func (server *Server) commitSubscriptionCatalog(ctx context.Context, subscriptio
 		if err != nil || snapshotRevision != base.snapshotRevision {
 			return nil, errSubscriptionCommitBusy
 		}
-		if len(snapshot) == 0 {
+		if len(snapshot) == 0 && !channel.unchanged {
 			if err = server.saveSubscriptionSnapshot(base.activeRevision, base.activeNodes); err != nil {
 				return nil, err
 			}
@@ -504,6 +670,13 @@ func (server *Server) commitSubscriptionCatalog(ctx context.Context, subscriptio
 		return nil, err
 	}
 	provider := subscriptionProviderMetadata(headers)
+	if channel.unchanged {
+		for key, value := range subscriptionObject(current["provider"]) {
+			if _, present := provider[key]; !present {
+				provider[key] = value
+			}
+		}
+	}
 	refreshedAt := server.now().UTC().Format(time.RFC3339Nano)
 	refBytes, err := canonicalJSON(ref)
 	if err != nil {
@@ -513,7 +686,13 @@ func (server *Server) commitSubscriptionCatalog(ctx context.Context, subscriptio
 	if err != nil {
 		return nil, err
 	}
-	state[id] = map[string]any{"source_revision": mustSubscriptionSourceRevision(subscription), "subscription_id": id, "fingerprint": fingerprint, "refreshed_at": refreshedAt, "catalog_ref": refObject, "provider": provider, "update_channel": map[string]any{"kind": channel.Kind, "outbound": channel.Outbound, "label": channel.Label}}
+	state[base.entryKey] = map[string]any{"source_revision": mustSubscriptionSourceRevision(subscription), "subscription_id": id, "fingerprint": fingerprint, "refreshed_at": refreshedAt, "catalog_ref": refObject, "provider": provider, "update_channel": map[string]any{"kind": channel.Kind, "outbound": channel.Outbound, "label": channel.Label}}
+	if validator := channel.validator; validSubscriptionETag(validator.etag) && safeRevision(validator.key) {
+		objectAt(state, base.entryKey)["http_validator"] = map[string]any{"etag": validator.etag, "key": validator.key, "compatible": validator.compatible}
+	}
+	if subscriptionUsesLocalImport(subscription) {
+		objectAt(state, base.entryKey)["source_kind"] = subscription["source_kind"]
+	}
 	if err = server.repository.saveAuxiliary("subscription-nodes", state); err != nil {
 		// Rename is the visibility boundary. A directory-sync/cache failure can
 		// happen after it; never report that the old pointer was retained when
@@ -529,14 +708,34 @@ func (server *Server) commitSubscriptionCatalog(ctx context.Context, subscriptio
 		}
 		return nil, err
 	}
-	select {
-	case server.subscriptionWake <- struct{}{}:
-	default:
+	if createStandalone {
+		// The catalog and its source-scoped pointer are durable first. Publishing
+		// the draft is the only step that makes this new source visible.
+		input, _ := ctx.Value(newImportContextKey{}).(*newSubscriptionImport)
+		if input != nil && len(input.secrets) > 0 {
+			undo, err := server.writeEntitySecrets(input.secrets)
+			if err != nil {
+				return nil, err
+			}
+			result, err := server.publishStandaloneDraft(newDraft, subscription, state, current, ref)
+			var uncertain subscriptionCatalogPublicationUnconfirmed
+			if err != nil && !errors.As(err, &uncertain) {
+				err = errors.Join(err, undo())
+			}
+			return result, err
+		}
+		return server.publishStandaloneDraft(newDraft, subscription, state, current, ref)
 	}
-	return map[string]any{"ok": true, "subscription_id": id, "nodes": int(ref.Count), "fingerprint": fingerprint, "provider": provider, "refreshed_at": refreshedAt, "update_channel": map[string]any{"kind": channel.Kind, "outbound": channel.Outbound, "label": channel.Label}, "activated": false, "message": subscriptionRefreshActivationMessage(base.activeConfig, subscription)}, nil
+	if !channel.unchanged {
+		select {
+		case server.subscriptionWake <- struct{}{}:
+		default:
+		}
+	}
+	return map[string]any{"ok": true, "subscription_id": id, "nodes": int(ref.Count), "fingerprint": fingerprint, "provider": provider, "refreshed_at": refreshedAt, "update_channel": map[string]any{"kind": channel.Kind, "outbound": channel.Outbound, "label": channel.Label}, "activated": false, "unchanged": channel.unchanged, "message": subscriptionRefreshActivationMessage(base.activeConfig, subscription)}, nil
 }
 
-func (server *Server) importSubscriptionCatalog(ctx context.Context, subscription map[string]any, body []byte, headers http.Header, maxNodes int, channel subscriptionRefreshChannel) (result map[string]any, resultErr error) {
+func (server *Server) importSubscriptionCatalog(ctx context.Context, subscription map[string]any, body []byte, headers http.Header, maxNodes int, channel subscriptionRefreshChannel, createStandalone bool) (result map[string]any, resultErr error) {
 	defer func() {
 		if resultErr == nil {
 			return
@@ -555,8 +754,13 @@ func (server *Server) importSubscriptionCatalog(ctx context.Context, subscriptio
 	}
 	defer cleanup()
 	fingerprintBytes := sha256.Sum256(body)
-	rawRef, err := server.buildRawSubscriptionCatalog(ctx, subscription, body, maxNodes, scratch)
+	rejectedGroups := make(map[string]bool)
+	rawRef, stats, err := server.buildRawSubscriptionCatalog(ctx, subscription, body, maxNodes, scratch, rejectedGroups)
 	if err != nil {
+		var parsed *subscriptionParseError
+		if stats.SkippedNodes != 0 && errors.As(err, &parsed) {
+			return nil, subscriptionImportRejection{err: err, stats: stats}
+		}
 		return nil, err
 	}
 	raw, err := subscriptioncatalog.Open(scratch, rawRef)
@@ -564,26 +768,40 @@ func (server *Server) importSubscriptionCatalog(ctx context.Context, subscriptio
 		return nil, err
 	}
 	defer raw.Close()
-	base, err := server.subscriptionCatalogBase(subscriptionText(subscription["id"]))
+	base, err := server.subscriptionCatalogBase(subscription, createStandalone)
 	if err != nil {
 		return nil, err
 	}
-	old, closeOld, err := server.openPreviousSubscriptionCatalog(ctx, subscription, base.entry, nil, false, scratch)
+	entry, previousRows := base.entry, base.previousRows
+	if !subscriptionInventoryMatchesSource(subscription, entry) {
+		entry = nil
+	}
+	for _, candidate := range objects(base.activeConfig["subscriptions"]) {
+		if subscriptionText(candidate["id"]) != subscriptionText(subscription["id"]) {
+			continue
+		}
+		if subscriptionUsesLocalImport(candidate) != subscriptionUsesLocalImport(subscription) ||
+			subscriptionUsesLocalImport(subscription) && mustSubscriptionSourceRevision(candidate) != mustSubscriptionSourceRevision(subscription) {
+			previousRows = nil
+		}
+		break
+	}
+	old, closeOld, err := server.openPreviousSubscriptionCatalog(ctx, subscription, entry, nil, false, scratch)
 	if err != nil {
 		return nil, err
 	}
 	defer closeOld()
-	applied, closeApplied, err := server.openPreviousSubscriptionCatalog(ctx, subscription, nil, base.previousRows, true, scratch)
+	applied, closeApplied, err := server.openPreviousSubscriptionCatalog(ctx, subscription, nil, previousRows, true, scratch)
 	if err != nil {
 		return nil, err
 	}
 	defer closeApplied()
-	ref, err := server.reconcileSubscriptionCatalog(ctx, subscription, raw, old, applied)
+	ref, err := server.reconcileSubscriptionCatalog(ctx, subscription, raw, old, applied, rejectedGroups)
 	if err != nil {
 		return nil, err
 	}
 	defer func() {
-		if resultErr != nil {
+		if resultErr != nil || result["replayed"] == true {
 			server.cleanupUnpublishedSubscriptionCatalog(ctx, ref)
 		}
 	}()
@@ -596,13 +814,14 @@ func (server *Server) importSubscriptionCatalog(ctx context.Context, subscriptio
 	if err != nil {
 		return nil, err
 	}
-	result, err = server.commitSubscriptionCatalog(ctx, subscription, hex.EncodeToString(fingerprintBytes[:]), ref, base, headers, channel)
+	result, err = server.commitSubscriptionCatalog(ctx, subscription, hex.EncodeToString(fingerprintBytes[:]), ref, base, headers, channel, createStandalone)
 	if err != nil {
 		return nil, subscriptionCommitError{err: err}
 	}
 	// Summary contains only distinct display strings, not node definitions.
 	// Keep it out of the small durable pointer document.
 	result["countries"], result["cities"], result["locations_pending"] = countries, cities, pending
+	stats.addSkipDiagnostics(result)
 	return result, nil
 }
 

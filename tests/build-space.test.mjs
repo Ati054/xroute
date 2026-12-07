@@ -26,11 +26,38 @@ test("insufficient host space prevents the build command", () => {
   assert.equal(spawned, false);
 });
 
+test("a low Windows workspace or WSL storage volume prevents WSL startup", () => {
+  for (const [workspaceGiB, expected] of [[1n, []], [50n, ["powershell.exe"]]]) {
+    const commands = [];
+    const storage = "D:\\test-wsl";
+    assert.throws(() => checkedBuild(["--wsl", "test-distro", "--", "go", "build"], {
+      platform: "win32", report: () => {},
+      statfs: (path) => ({ bavail: path.endsWith("test-wsl") ? 1n : workspaceGiB, bsize: GiB }),
+      spawn: (command, _args, options) => {
+        commands.push(command);
+        assert.equal(command, "powershell.exe");
+        assert.equal(options.env.XROUTE_BUILD_SPACE_WSL, "test-distro");
+        return { status: 0, stdout: `${storage}\r\n` };
+      },
+    }), /Insufficient build space/);
+    assert.deepEqual(commands, expected);
+  }
+});
+
+test("unknown Windows backing storage prevents WSL startup", () => {
+  const commands = [];
+  assert.throws(() => checkedBuild(["--wsl", "missing-distro"], {
+    platform: "win32", report: () => {}, statfs: () => ({ bavail: 50n, bsize: GiB }),
+    spawn: (command) => { commands.push(command); return { status: 1, stdout: "" }; },
+  }), /Cannot verify the Windows storage location/);
+  assert.deepEqual(commands, ["powershell.exe"]);
+});
+
 test("WSL check failure and low guest space prevent the build command", () => {
   for (const response of [{ status: 1 }, { status: 0, stdout: df.replace("52428800", "1024") }, { error: new Error("timeout") }]) {
     const commands = [];
     assert.throws(() => checkedBuild(["--wsl", "test-distro", "--", "go", "build"], {
-      statfs: () => ({ bavail: 50n, bsize: GiB }),
+      platform: "linux", statfs: () => ({ bavail: 50n, bsize: GiB }),
       spawn: (command) => { commands.push(command); return response; }, report: () => {},
     }));
     assert.deepEqual(commands, ["wsl.exe"]);
@@ -40,15 +67,16 @@ test("WSL check failure and low guest space prevent the build command", () => {
 test("checked build preserves command arguments and exit status without a shell", () => {
   const commands = [];
   const status = checkedBuild(["--wsl", "test-distro", "--", "go", "test", "./internal/agent"], {
-    statfs: () => ({ bavail: 50n, bsize: GiB }), report: () => {},
+    platform: "win32", statfs: () => ({ bavail: 50n, bsize: GiB }), report: () => {},
     spawn: (command, args, options) => {
       commands.push({ command, args, options });
+      if (command === "powershell.exe") return { status: 0, stdout: "D:\\test-wsl\r\n" };
       return command === "wsl.exe" ? { status: 0, stdout: df } : { status: 3 };
     },
   });
   assert.equal(status, 3);
-  assert.equal(commands[0].options.timeout, 30000);
-  assert.equal(commands[0].args[commands[0].args.indexOf("--cd") + 1], "/");
-  assert.equal(commands[0].options.cwd, process.platform === "win32" ? process.env.SystemRoot : undefined);
-  assert.deepEqual(commands[1], { command: "go", args: ["test", "./internal/agent"], options: { stdio: "inherit" } });
+  assert.equal(commands[1].options.timeout, 30000);
+  assert.equal(commands[1].args[commands[1].args.indexOf("--cd") + 1], "/");
+  assert.equal(commands[1].options.cwd, process.env.SystemRoot);
+  assert.deepEqual(commands[2], { command: "go", args: ["test", "./internal/agent"], options: { stdio: "inherit" } });
 });

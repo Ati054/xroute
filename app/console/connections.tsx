@@ -1,14 +1,14 @@
 "use client";
 
-import { JsonObject, createCollectionItem, deleteCollectionItem, getSubscriptionMetadata, getSubscriptionNodes, probeTlsEndpoint, refreshSubscription, saveCurrentDraft, updateCollectionItem } from "../api-client";
+import { JsonObject, getSubscriptionMetadata, getSubscriptionNodes, probeTlsEndpoint, refreshSubscription, saveCurrentDraft, updateCollectionItem } from "../api-client";
 import { automaticCidrHint, supportsAutomaticCidr } from "../cdn-capabilities";
 import { useLanguage } from "../i18n";
 import { mergeSubscriptionMetadata } from "../subscription-metadata";
 import { disableSubscriptionPublication } from "../subscription-publication";
 import { hostnameAfterTLSProfileChange, hostnameForTLSProfileInitialization, subscriptionEndpointUsesTLSHostname, subscriptionEndpointValueAfterConfigRefresh, tlsConcreteHostnames } from "../tls-hostnames";
 import { TlsTransferDialog } from "../tls-transfer";
-import { CDN_PROVIDERS, CLOUDFLARE_HTTPS_PORTS, RevisionState, SectionTitle, StatusPill, Toggle, Tone, asObject, asObjectList, asStringList, asText, cdnDeploymentsForTransport, cdnProviderName, configuredItemStatus, configuredItemTone, entityIdFromName, expiryText, generateOriginHeaderSecret, isErrorMessage, itemName, prefixedErrorMessage, resultMessage, localizedCount, subscriptionIntervalText, tlsProfileExpiry, tlsProfileName, transportKindLabel, useConnectionHostname, withDeploymentReadiness } from "./shared";
-import { FormEvent, useEffect, useRef, useState } from "react";
+import { CDN_PROVIDERS, CLOUDFLARE_HTTPS_PORTS, RevisionState, SectionTitle, StatusPill, Toggle, Tone, asObject, asObjectList, asStringList, asText, cdnDeploymentsForTransport, cdnProviderName, configuredItemStatus, configuredItemTone, expiryText, generateOriginHeaderSecret, isErrorMessage, itemName, prefixedErrorMessage, resultMessage, localizedCount, subscriptionIntervalText, tlsProfileExpiry, tlsProfileName, transportKindLabel, useConnectionHostname, withDeploymentReadiness } from "./shared";
+import { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 
 export function Connections({
@@ -46,15 +46,9 @@ export function Connections({
   const [initialNodeCities, setInitialNodeCities] = useState<Record<string, string>>({});
   const [nodeBusy, setNodeBusy] = useState(false);
   const [subscriptionMetadataError, setSubscriptionMetadataError] = useState(false);
-  const [reserveName, setReserveName] = useState("");
-  const [reserveLink, setReserveLink] = useState("");
-  const [editingReserveId, setEditingReserveId] = useState("");
-  const [reserveBusy, setReserveBusy] = useState(false);
-  const [reserveMessage, setReserveMessage] = useState("");
   const [subscriptionEndpointDialogOpen, setSubscriptionEndpointDialogOpen] =
     useState(false);
   const subscriptionEndpointBodyRef = useRef<HTMLDivElement>(null);
-  const [reserveDialogOpen, setReserveDialogOpen] = useState(false);
   const configuredPublicPort = Number(
     asObject(config.ingress).public_listen_port ?? 443,
   );
@@ -492,9 +486,6 @@ export function Connections({
         ? `${configuredSubscriptionHostname || tr("Прямой домен не задан")} + ${configuredDualCdnHostname || tr("CDN-домен не выбран")}`
         : configuredSubscriptionHostname || tr("Домен не настроен");
   const configuredSubscriptions = asObjectList(config.subscriptions);
-  const configuredSubscriptionReserves = asObjectList(
-    config.subscription_reserves,
-  );
   const subscriptionIdsKey = configuredSubscriptions
     .map((subscription) => asText(subscription.id, ""))
     .filter(Boolean)
@@ -702,8 +693,10 @@ export function Connections({
   const subscriptionRows = configuredSubscriptions.map((subscription) => ({
          id: asText(subscription.id, "unknown"),
          name: itemName(subscription),
-         last: subscriptionIntervalText(subscription, locale),
-         expiry: subscriptionMetadata[asText(subscription.id, "")]
+         file: subscription.source_kind === "file" || subscription.source_kind === "server",
+         server: subscription.source_kind === "server",
+         last: subscription.source_kind === "file" || subscription.source_kind === "server" ? tr("Вручную") : subscriptionIntervalText(subscription, locale),
+         expiry: subscription.source_kind === "server" ? tr("Сервер") : subscription.source_kind === "file" ? tr("Из файла") : subscriptionMetadata[asText(subscription.id, "")]
            ? expiryText(asObject(subscriptionMetadata[asText(subscription.id, "")].provider).expires_at, locale)
            : subscriptionMetadataError ? tr("Повторная загрузка срока…") : tr("Загрузка срока…"),
          enabled: subscription.enabled !== false,
@@ -1085,94 +1078,6 @@ export function Connections({
     }
   }
 
-  function resetReserveEditor() {
-    setEditingReserveId("");
-    setReserveName("");
-    setReserveLink("");
-    setReserveMessage("");
-    setReserveDialogOpen(false);
-  }
-
-  async function saveSubscriptionReserve(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault();
-    const displayName = reserveName.trim();
-    const link = reserveLink.trim();
-    if (!displayName) {
-      setReserveMessage(tr("Ошибка: укажите понятное имя резервного подключения."));
-      return;
-    }
-    if (!editingReserveId && !link) {
-      setReserveMessage(tr("Ошибка: вставьте одну ссылку VLESS."));
-      return;
-    }
-    if (link && !link.toLowerCase().startsWith("vless://")) {
-      setReserveMessage(tr("Ошибка: резерв должен быть одной ссылкой VLESS."));
-      return;
-    }
-    if (!editingReserveId && configuredSubscriptionReserves.length >= 3) {
-      setReserveMessage(tr("Ошибка: можно настроить не более трёх независимых резервов."));
-      return;
-    }
-    const reserveId =
-      editingReserveId ||
-      entityIdFromName(
-        displayName,
-        new Set(
-          configuredSubscriptionReserves.map((item) => asText(item.id, "")),
-        ),
-        "subscription-reserve",
-      );
-    const existing =
-      configuredSubscriptionReserves.find(
-        (item) => asText(item.id, "") === reserveId,
-      ) ?? {};
-    const item: JsonObject = {
-      ...existing,
-      id: reserveId,
-      display_name: displayName,
-      enabled: true,
-      ...(link ? { link } : {}),
-    };
-    setReserveBusy(true);
-    setReserveMessage("");
-    try {
-      if (editingReserveId) {
-        await updateCollectionItem(
-          "subscription-reserves",
-          reserveId,
-          item,
-        );
-      } else {
-        await createCollectionItem("subscription-reserves", item);
-      }
-      await onDraftChanged();
-      setReserveMessage(tr("Резервный VLESS сохранён. Для включения примените изменения."));
-      setEditingReserveId("");
-      setReserveName("");
-      setReserveLink("");
-      setReserveDialogOpen(false);
-    } catch (error) {
-      setReserveMessage(prefixedErrorMessage(error));
-    } finally {
-      setReserveBusy(false);
-    }
-  }
-
-  async function removeSubscriptionReserve(reserveId: string) {
-    setReserveBusy(true);
-    setReserveMessage("");
-    try {
-      await deleteCollectionItem("subscription-reserves", reserveId);
-      await onDraftChanged();
-      if (editingReserveId === reserveId) resetReserveEditor();
-      setReserveMessage(tr("Резервный VLESS удалён. Для включения примените изменения."));
-    } catch (error) {
-      setReserveMessage(prefixedErrorMessage(error));
-    } finally {
-      setReserveBusy(false);
-    }
-  }
-
   return (
     <>
       <SectionTitle
@@ -1183,12 +1088,12 @@ export function Connections({
         <article className="card panel-card">
           <div className="panel-heading">
             <div>
-              <h3>{tr("Подписки")}</h3>
+              <h3>{tr("Подписки и серверы")}</h3>
             </div>
             <div className="panel-heading-actions">
               <StatusPill tone={configuredSubscriptions.length ? "info" : "muted"}>
                 {configuredSubscriptions.length
-                  ? localizedCount(configuredSubscriptions.length, [tr("подписка"), tr("подписки"), tr("подписок")], locale)
+                  ? localizedCount(configuredSubscriptions.length, [tr("источник"), tr("источника"), tr("источников")], locale)
                   : tr("Не настроено")}
               </StatusPill>
               <button
@@ -1209,14 +1114,14 @@ export function Connections({
                 <small>{subscription.expiry}</small>
               </div>
               <div className="subscription-schedule">
-                <small>{tr("Автопроверка")}</small>
+                <small>{subscription.file ? tr("Проверка") : tr("Автопроверка")}</small>
                 <strong>{subscription.last}</strong>
               </div>
               <details className="subscription-action-menu">
                 <summary className="button button-secondary button-compact">
                    {tr("Действия")} </summary>
                 <div className="subscription-action-popover">
-                  <button
+                  {!subscription.file ? <button
                   type="button"
                   disabled={
                     !subscription.enabled ||
@@ -1252,7 +1157,7 @@ export function Connections({
                       : subscription.enabled
                         ? tr("Проверить сейчас")
                         : tr("Подписка выключена")}
-                  </button>
+                  </button> : null}
                   <button
                   type="button"
                   disabled={nodeBusy}
@@ -1261,7 +1166,7 @@ export function Connections({
                     openNodeLocations(subscription.id);
                   }}
                 >
-                   {tr("Узлы и города")} </button>
+                   {tr(subscription.server ? "Расположение сервера" : "Узлы и города")} </button>
                   <button
                   type="button"
                   onClick={(event) => {
@@ -1276,7 +1181,7 @@ export function Connections({
           ))}
           {!subscriptionRows.length ? (
             <div className="empty-result">
-               {tr("Подписок пока нет. Добавьте HTTPS-подписку кнопкой выше.")} </div>
+               {tr("Подписок и серверов пока нет.")} </div>
           ) : null}
           {nodeSubscriptionId ? (
             <section className="node-location-editor">
@@ -1307,7 +1212,14 @@ export function Connections({
               {!nodeRows.length ? (
                 <aside className="notice notice-neutral">
                   <span className="notice-icon">i</span>
-                  <div><strong>{tr("Узлов пока нет")}</strong><p>{tr("Сначала нажмите «Проверить сейчас», затем откройте этот список снова.")}</p></div>
+                  <div>
+                    <strong>{tr("Узлов пока нет")}</strong>
+                    <p>{subscriptionRows.some((row) => row.id === nodeSubscriptionId && row.server)
+                      ? tr("Откройте настройки и вставьте ссылку сервера.")
+                      : subscriptionRows.some((row) => row.id === nodeSubscriptionId && row.file)
+                      ? tr("Откройте настройки подписки и выберите файл.")
+                      : tr("Сначала нажмите «Проверить сейчас», затем откройте этот список снова.")}</p>
+                  </div>
                 </aside>
               ) : (
                 <div className="node-location-actions">
@@ -1337,83 +1249,6 @@ export function Connections({
               {subscriptionMessage}
             </div>
           ) : null}
-        </article>
-        <article className="card panel-card subscription-reserve-panel">
-          <div className="panel-heading">
-            <div>
-              <h3>{tr("Независимые VLESS")}</h3>
-            </div>
-            <div className="panel-heading-actions">
-              <StatusPill tone={configuredSubscriptionReserves.length ? "info" : "muted"}>
-                {configuredSubscriptionReserves.length}  {tr("из 3")} </StatusPill>
-              <button
-                className="button button-secondary button-compact"
-                type="button"
-                disabled={reserveBusy || configuredSubscriptionReserves.length >= 3}
-                onClick={() => {
-                  setEditingReserveId("");
-                  setReserveName("");
-                  setReserveLink("");
-                  setReserveMessage("");
-                  setReserveDialogOpen(true);
-                }}
-              >
-                 {tr("+ Добавить резерв")} </button>
-            </div>
-          </div>
-          <div className="subscription-reserve-list">
-            {configuredSubscriptionReserves.map((reserve) => {
-              const reserveId = asText(reserve.id, "");
-              const node = asObject(reserve.node);
-              const server = asText(node.server, tr("Сервер не определён"));
-              const port = asText(node.server_port, "");
-              return (
-                <article className="card transport-card settings-launch-card" key={reserveId}>
-                  <div className="transport-summary">
-                    <div className="transport-title">
-                      <h3>{itemName(reserve)}</h3>
-                      <code>{server}{port ? `:${port}` : ""}</code>
-                    </div>
-                    <div className="transport-detail">
-                      <span className="signal-dot signal-ok" aria-hidden="true" />
-                      <span>{tr("Независимый VLESS · UUID скрыт")}</span>
-                    </div>
-                  </div>
-                  <div className="transport-actions">
-                    <StatusPill tone="ok">{tr("Настроено")}</StatusPill>
-                    <button
-                      className="button button-tertiary"
-                      type="button"
-                      disabled={reserveBusy}
-                      onClick={() => {
-                        setEditingReserveId(reserveId);
-                        setReserveName(itemName(reserve));
-                        setReserveLink("");
-                        setReserveMessage("");
-                        setReserveDialogOpen(true);
-                      }}
-                    >
-                       {tr("Настроить")} </button>
-                  </div>
-                </article>
-              );
-            })}
-            {!configuredSubscriptionReserves.length ? (
-              <div className="empty-result">
-                 {tr("Независимые резервные подключения пока не настроены.")} </div>
-            ) : null}
-          </div>
-            {reserveMessage ? (
-              <div
-                className={`inline-result ${
-                  isErrorMessage(reserveMessage) ? "inline-result-error" : ""
-                }`}
-                role={isErrorMessage(reserveMessage) ? "alert" : "status"}
-              >
-                <span>{isErrorMessage(reserveMessage) ? "!" : "✓"}</span>
-                {reserveMessage}
-              </div>
-            ) : null}
         </article>
       </section>
 
@@ -1803,27 +1638,6 @@ export function Connections({
           )
         : null}
 
-      {reserveDialogOpen ? (
-        <div className="modal-backdrop" role="presentation" onMouseDown={resetReserveEditor}>
-          <section className="modal" role="dialog" aria-modal="true" aria-labelledby="reserve-vless-title" onMouseDown={(event) => event.stopPropagation()}>
-            <button className="modal-close" type="button" onClick={resetReserveEditor} aria-label={tr("Закрыть")}>×</button>
-            <form onSubmit={saveSubscriptionReserve}>
-              <p className="eyebrow">{tr("Резерв обновления")}</p>
-              <h2 id="reserve-vless-title">{editingReserveId ? tr("Настроить резервный VLESS") : tr("Добавить резервный VLESS")}</h2>
-              <p className="modal-lead">{tr("Узел используется только для обновления недоступных подписок и не участвует в пользовательском трафике.")}</p>
-              <div className="form-grid form-grid-single">
-                <label className="field">{tr("Понятное имя")}<input value={reserveName} maxLength={96} placeholder={tr("Резерв · Польша Reality")} onChange={(event) => setReserveName(event.target.value)} /></label>
-                <label className="field">{tr("Ссылка VLESS")}<input type="password" autoComplete="off" value={reserveLink} placeholder={editingReserveId ? tr("Оставьте пустым, чтобы сохранить текущую") : "vless://…"} onChange={(event) => setReserveLink(event.target.value)} /><small>{tr("UUID сохраняется на сервере и не возвращается в браузер.")}</small></label>
-              </div>
-              {reserveMessage ? <div className={`inline-result ${isErrorMessage(reserveMessage) ? "inline-result-error" : ""}`} role={isErrorMessage(reserveMessage) ? "alert" : "status"}><span>{isErrorMessage(reserveMessage) ? "!" : "✓"}</span>{reserveMessage}</div> : null}
-              <div className="modal-actions modal-actions-split">
-                {editingReserveId ? <button className="button button-danger" type="button" disabled={reserveBusy} onClick={() => void removeSubscriptionReserve(editingReserveId)}>{tr("Удалить")}</button> : <span />}
-                <div><button className="button button-tertiary" type="button" disabled={reserveBusy} onClick={resetReserveEditor}>{tr("Отмена")}</button><button className="button button-primary" type="submit" disabled={reserveBusy || (!editingReserveId && configuredSubscriptionReserves.length >= 3)}>{reserveBusy ? tr("Сохраняю…") : tr("Сохранить")}</button></div>
-              </div>
-            </form>
-          </section>
-        </div>
-      ) : null}
     </>
   );
 }

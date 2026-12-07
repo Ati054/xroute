@@ -26,7 +26,15 @@ export async function verifyConsoleWorkflows(browser, baseURL, { screenshotDirec
       {id: "wizard-internal-1", kind: "internal", enabled: true, cidrs: ["10.88.0.0/24"]},
       {id: "wizard-internal-2", kind: "internal", enabled: true, cidrs: ["172.31.255.0/30"]},
     ];
-    config.policies = [{id: "test-route", display_name: "Test route", enabled: true, mode: "priority", traffic_mode: "vless_with_wan_exceptions", outbounds: [], locations: [], selection_order: []}];
+    config.policies = [{id: "test-route", display_name: "Test route", enabled: true, mode: "priority", traffic_mode: "vless_with_wan_exceptions", outbounds: [], locations: [], selection_order: ["group:legacy-rule"],
+      node_groups: [
+        {id: "legacy-selector", name: "Old unavailable binding", provider_group_id: "000000000000000000000001",
+          provider_mode: "selector", provider_member: "9999999999999999"},
+        {id: "legacy-rule", name: "Old name rule", subscription_ids: ["test-feed"], name_contains: "Berlin, lin", name_excludes: "test"},
+      ],
+    }];
+    config.subscriptions = [{id: "test-feed", display_name: "Test provider", enabled: true},
+      {id: "office-server", display_name: "Office server", source_kind: "server", enabled: true}];
     config.local_clients = ["lan", "wireguard", "ppp-vpn"].map((kind, index) => ({
       id: `test-${kind}`, name: `Test ${kind}`, enabled: true, source_kind: kind,
       source_cidrs: [kind === "lan" ? "10.100.100.101/32" : `10.90.${index}.2/32`], source_peer_refs: kind === "wireguard" ? ["*TEST"] : [],
@@ -37,6 +45,7 @@ export async function verifyConsoleWorkflows(browser, baseURL, { screenshotDirec
     let draft = structuredClone(config), active = structuredClone(config), revision = 1, activeRevision = 1;
     let failNextSave = false, delayNextSave = 0, failNextApply = false;
     let holdStatus = false;
+    let nodeInventoryWait;
     const heldStatus = [];
     const releaseStatus = () => {holdStatus = false; heldStatus.splice(0).forEach(resolve => resolve());};
     const writes = [], applies = [], unexpected = [], errors = [];
@@ -65,6 +74,26 @@ export async function verifyConsoleWorkflows(browser, baseURL, { screenshotDirec
         response = {state: firstLaunch ? "unconfigured" : "healthy", active_revision: String(activeRevision), last_apply: {previous_revision: "test-predecessor"}, selector_health: {}, subscriptions: {}, acme: {}};
       }
       else if (pathname === "/client-telemetry") response = {sampled_at: "test", clients: []};
+      else if (pathname === "/subscriptions/test-feed/nodes") {
+        await nodeInventoryWait;
+        response = {nodes: [
+        {id: "test-berlin", label: "Berlin", country: "DE", protocol: "vless", subscription_id: "test-feed", subscription_display_name: "Test provider", location_key: "0000000000000001", provider_groups: [
+          {id: "000000000000000000000001", name: "Imported manual", mode: "selector", preferred: true},
+          {id: "000000000000000000000002", name: "Imported auto", mode: "urltest"},
+        ]},
+        {id: "test-amsterdam", label: "Amsterdam", country: "NL", protocol: "socks", subscription_id: "test-feed", subscription_display_name: "Test provider", location_key: "0000000000000002", provider_groups: [
+          {id: "000000000000000000000001", name: "Imported manual", mode: "selector"},
+        ]},
+        ...Array.from({length: 52}, (_, index) => ({
+          id: `test-server-${index + 1}`, label: `Fixture server ${index + 1}`, country: "CA", protocol: index === 51 ? "reality" : "vless",
+          subscription_id: "test-feed", subscription_display_name: "Test provider",
+          location_key: (index + 4).toString(16).padStart(16, "0"),
+        })),
+        ]};
+      }
+      else if (pathname === "/subscriptions/office-server/nodes") response = {nodes: [
+        {id: "office-node", subscription_id: "office-server", subscription_display_name: "Office server", label: "Office server", country: "NL", location_key: "0000000000000003", protocol: "vless", source_type: "standalone-server"},
+      ]};
       else if (pathname === "/routeros/discover") response = {routeros: {
         live_available: true, wireguard_egress_inventory_complete: true, wireguard_egress_candidates: [{interface: "wg-exit", eligible: true}],
         client_source_inventory_complete: {lan: true, wireguard: true, "ppp-vpn": true},
@@ -161,6 +190,92 @@ export async function verifyConsoleWorkflows(browser, baseURL, { screenshotDirec
       await page.locator(".routing-policy-section .button-primary").first().click();
       const routeEditor = page.locator(".policy-editor-modal");
       const routeBody = routeEditor.locator(".policy-editor-body");
+      const filterView = routeEditor.getByRole("button", {name: locale === "ru" ? "Фильтр" : "Filter", exact: true});
+      await filterView.click();
+      const include = routeEditor.getByRole("textbox", {name: locale === "ru" ? "Совпадение" : "Include names"});
+      const exclude = routeEditor.getByRole("textbox", {name: locale === "ru" ? "Исключение" : "Exclude names"});
+      const search = routeEditor.getByRole("searchbox", {name: locale === "ru" ? "Поиск по списку узлов" : "Search the node list"});
+      const matches = routeEditor.locator(".subscription-node-filter-preview");
+      const matchingRows = matches.getByRole("listitem");
+      await matchingRows.first().waitFor();
+      assert.equal(await matchingRows.count(), 50);
+      assert.match(await matches.innerText(), /54/u);
+      assert.match(await matchingRows.first().innerText(), /Berlin[\s\S]*Test provider[\s\S]*VLESS/u);
+      await search.fill("Fixture server 52");
+      assert.equal(await matchingRows.count(), 1);
+      const beforeSearch = writes.length;
+      await search.press("Enter");
+      assert.equal(writes.length, beforeSearch);
+      assert.equal(await include.inputValue(), "");
+      assert.equal(await exclude.inputValue(), "");
+      await search.fill("");
+      await matches.getByRole("button", {name: locale === "ru" ? "Показать ещё узлы" : "Show more nodes"}).click();
+      assert.equal(await matchingRows.count(), 54);
+      const filterScope = routeEditor.locator(".subscription-node-filter-scope");
+      await filterScope.locator("summary").click();
+      const protocols = filterScope.locator('input[placeholder="vless, hysteria2"]');
+      await protocols.fill("reality");
+      assert.equal(await matchingRows.count(), 1);
+      assert.match(await matchingRows.first().innerText(), /Fixture server 52[\s\S]*REALITY/u);
+      await protocols.fill("vless");
+      assert.match(await matches.getByRole("status").innerText(), /53/u);
+      await protocols.fill("");
+      await filterScope.locator("summary").click();
+      assert.equal(await routeEditor.getByRole("button", {name: locale === "ru" ? "Использовать фильтр" : "Use filter", exact: true}).count(), 0);
+      await include.fill('"Berlin');
+      assert.equal(await include.getAttribute("aria-invalid"), "true");
+      await include.fill('"Berlin" | dam');
+      await exclude.fill("RLI");
+      assert.match(await matches.innerText(), /1\s*\n.*Amsterdam/u);
+      assert.doesNotMatch(await matches.innerText(), /Berlin/);
+      const geography = routeEditor.getByRole("button", {name: locale === "ru" ? "По странам" : "By country", exact: true});
+      await geography.click();
+      assert.equal(await include.count(), 0);
+      await filterView.click();
+      assert.equal(await include.inputValue(), '"Berlin" | dam');
+      if (screenshotDirectory && locale === "ru") {
+        for (const width of [1440, 390]) {
+          await page.setViewportSize({width, height: 900});
+          await filterView.scrollIntoViewIfNeeded();
+          assert.ok(await routeBody.evaluate(body => body.scrollWidth <= body.clientWidth));
+          await page.screenshot({path: `${screenshotDirectory}/route-filter-${width}.png`, animations: "disabled"});
+        }
+        await page.setViewportSize({width: 1440, height: 900});
+      }
+      await geography.click();
+      assert.equal(await routeEditor.getByText(locale === "ru" ? "Группы по правилам" : "Rule-based groups", {exact: true}).count(), 0);
+      const imported = routeEditor.getByRole("group", {name: locale === "ru" ? "Группы из подписок" : "Subscription groups"});
+      const importedHeader = imported.getByRole("button");
+      await importedHeader.waitFor();
+      assert.equal(await importedHeader.getAttribute("aria-expanded"), "false");
+      assert.match(await importedHeader.innerText(), /0\s+(?:из|of)\s+2/u);
+      assert.equal(await imported.getByRole("checkbox").count(), 0);
+      await importedHeader.press("Enter");
+      const manual = imported.getByRole("checkbox", {name: /Imported manual/});
+      await manual.click();
+      assert.equal(await manual.isChecked(), true);
+      assert.match(await manual.locator("..").innerText(), /Test provider · Berlin/);
+      await manual.uncheck();
+      assert.equal(await manual.count(), 1);
+      await manual.check();
+      const auto = imported.getByRole("checkbox", {name: /Imported auto/});
+      await auto.click();
+      assert.equal(await auto.isChecked(), true);
+      assert.equal(await imported.getByRole("combobox").count(), 0);
+      await importedHeader.click();
+      assert.equal(await importedHeader.getAttribute("aria-expanded"), "false");
+      assert.match(await importedHeader.innerText(), /2\s+(?:из|of)\s+2/u);
+      await importedHeader.press("Space");
+      assert.equal(await manual.isChecked(), true);
+      assert.equal(await auto.isChecked(), true);
+      const individual = routeEditor.getByRole("group", {name: locale === "ru" ? "Отдельные серверы" : "Individual servers"});
+      const standalone = individual.getByRole("checkbox", {name: /Office server/});
+      await standalone.check();
+      assert.equal(await standalone.isChecked(), true);
+      if (screenshotDirectory && locale === "ru") {
+        await individual.scrollIntoViewIfNeeded();
+        await page.screenshot({path: `${screenshotDirectory}/route-sources.png`, animations: "disabled"});
+      }
       for (const [group, option] of [["WireGuard", "WG · wg-exit"], ["Reverse VLESS", "Test reverse"]]) {
         const expander = routeEditor.getByRole("button", {name: new RegExp(`${group}$`)});
         if (await expander.getAttribute("aria-expanded") === "false") await expander.click();
@@ -176,7 +291,65 @@ export async function verifyConsoleWorkflows(browser, baseURL, { screenshotDirec
         const footer = body.nextElementSibling.getBoundingClientRect();
         return note.top >= viewport.top && note.bottom + 16 <= footer.top;
       }));
+      await routeEditor.locator('input[name="display_name"]').fill("Selected sources");
+      await filterView.click();
+      await include.fill('"Berlin');
+      await geography.click();
+      assert.equal(await routeEditor.locator('input[name="invalid_node_filter"]').count(), 1);
+      const beforeInvalidFilter = writes.length;
+      await routeEditor.locator('button[type="submit"]').click();
+      const filterError = routeEditor.locator(".policy-editor-error");
+      await filterError.waitFor();
+      assert.match(await filterError.innerText(), locale === "ru" ? /Исправьте условия фильтра узлов\./u : /Fix the node filter conditions\./u);
+      assert.equal(writes.length, beforeInvalidFilter);
+      await filterView.click();
+      await include.fill('"Berlin" | dam');
+      await routeEditor.locator('button[type="submit"]').click();
+      await routeEditor.locator(".modal-success .button-primary").click();
+      const selectedSources = draft.policies.find(policy => policy.display_name === "Selected sources");
+      assert.deepEqual(selectedSources.locations, ["0000000000000003"]);
+      assert.deepEqual(selectedSources.node_groups.filter(group => group.provider_group_id).map(group => [group.provider_mode, group.provider_member]), [
+        ["selector", "0000000000000001"], ["urltest", undefined],
+      ]);
+      const savedFilter = selectedSources.node_groups.find(group => !group.provider_group_id);
+      assert.deepEqual([savedFilter.name_include, savedFilter.name_exclude], ['"Berlin" | dam', "RLI"]);
+      assert.ok(selectedSources.selection_order.includes("location:0000000000000003"));
+      for (const group of selectedSources.node_groups) assert.ok(selectedSources.selection_order.includes(`group:${group.id}`));
+      const historicalRoute = page.locator(".policy-card").filter({has: page.getByRole("heading", {name: "Test route", exact: true})});
+      await historicalRoute.locator(".policy-card-actions .button-secondary").click();
+      await filterView.click();
+      assert.equal(await include.inputValue(), "Berlin, lin");
+      assert.equal(await exclude.inputValue(), "test");
+      assert.match(await matches.innerText(), /1\s*\n.*Berlin/u);
+      await geography.click();
+      await importedHeader.click();
+      const currentManual = routeEditor.getByRole("checkbox", {name: /Imported manual/});
+      await currentManual.check();
+      assert.equal(await currentManual.count(), 1);
+      assert.equal(await routeEditor.getByText("Old unavailable binding").count(), 0);
+      await routeEditor.locator(".policy-priority-actions button").last().click();
+      assert.equal(await currentManual.isChecked(), false);
+      await currentManual.check();
+      assert.equal(await currentManual.isChecked(), true);
       await routeEditor.locator(".modal-close").click();
+      let releaseInventory;
+      nodeInventoryWait = new Promise(resolve => { releaseInventory = resolve; });
+      try {
+        await historicalRoute.locator(".policy-card-actions .button-secondary").click();
+        const loading = routeEditor.locator(".subscription-discovery-empty");
+        await loading.waitFor();
+        await filterView.click();
+        await routeEditor.getByRole("button", {name: locale === "ru" ? "Удалить фильтр" : "Remove filter", exact: true}).click();
+        releaseInventory();
+        await loading.waitFor({state: "hidden"});
+        const priority = routeEditor.locator(".policy-priority-builder");
+        assert.doesNotMatch((await priority.allTextContents()).join(" "), /group:legacy-rule|Недоступная группа|Unavailable group/);
+        assert.equal(await routeEditor.getByText("Old name rule", {exact: true}).count(), 0);
+        await routeEditor.locator(".modal-close").click();
+      } finally {
+        releaseInventory();
+        nodeInventoryWait = undefined;
+      }
       assert.equal(await ping.isChecked(), false);
       const reverseName = page.locator(".reverse-vless-settings input").first();
       const longName = `Reverse ${locale} complete name`;

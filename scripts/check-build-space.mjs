@@ -1,10 +1,19 @@
 import { statfsSync } from "node:fs";
 import { spawnSync } from "node:child_process";
-import { resolve } from "node:path";
+import { resolve, win32 } from "node:path";
 import { pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
 
 const GiB = 1024n ** 3n;
+const wslRegistryQuery = String.raw`
+$ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+$distributions = Get-ChildItem -LiteralPath 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Lxss' |
+    ForEach-Object { Get-ItemProperty -LiteralPath $_.PSPath } |
+    Where-Object { $_.DistributionName -eq $env:XROUTE_BUILD_SPACE_WSL }
+if (@($distributions).Count -ne 1 -or -not $distributions.BasePath) { exit 1 }
+[Console]::WriteLine($distributions.BasePath)
+`;
 
 export function requireBuildSpace(snapshots, minimumGiB = 8) {
   if (!Number.isSafeInteger(minimumGiB) || minimumGiB < 1 || minimumGiB > 1024) {
@@ -40,23 +49,42 @@ export function checkedBuild(args, deps = { statfs: statfsSync, spawn: spawnSync
     "wsl-path": { type: "string", multiple: true },
     "min-free-gib": { type: "string", default: "8" },
   } });
-  const snapshots = (values.path ?? [process.cwd()]).map((path) => {
-    const fs = deps.statfs(resolve(path), { bigint: true });
-    return { name: resolve(path), available: fs.bavail * fs.bsize };
-  });
+  const minimum = Number(values["min-free-gib"]);
+  const platform = deps.platform ?? process.platform;
+  const hostSnapshot = (path) => {
+    const name = resolve(path);
+    const fs = deps.statfs(name, { bigint: true });
+    return { name, available: fs.bavail * fs.bsize };
+  };
+  const snapshots = (values.path ?? [process.cwd()]).map(hostSnapshot);
+  requireBuildSpace(snapshots, minimum);
   if (values.wsl) {
+    if (platform === "win32") {
+      const host = deps.spawn("powershell.exe", ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", wslRegistryQuery], {
+        encoding: "utf8", timeout: 10000, cwd: process.env.SystemRoot,
+        env: { ...process.env, XROUTE_BUILD_SPACE_WSL: values.wsl },
+      });
+      const basePath = host.stdout?.trim();
+      if (host.error || host.status !== 0 || !basePath || /[\r\n]/.test(basePath) || !win32.isAbsolute(basePath)) {
+        throw new Error(`Cannot verify the Windows storage location for WSL distribution ${values.wsl}`);
+      }
+      const backingFilesystem = hostSnapshot(basePath);
+      requireBuildSpace([backingFilesystem], minimum);
+      snapshots.push(backingFilesystem);
+    }
     const paths = values["wsl-path"] ?? ["/var/lib/docker", "/tmp"];
     const result = deps.spawn("wsl.exe", ["--distribution", values.wsl, "--user", "root", "--cd", "/",
       "--exec", "df", "-Pk", "--", ...paths], {
       encoding: "utf8", timeout: 30000,
-      cwd: process.platform === "win32" ? process.env.SystemRoot : undefined,
+      cwd: platform === "win32" ? process.env.SystemRoot : undefined,
     });
     if (result.error || result.status !== 0) throw new Error("Cannot verify WSL free space");
-    snapshots.push(...parseDf(result.stdout));
+    const guest = parseDf(result.stdout);
+    requireBuildSpace(guest, minimum);
+    snapshots.push(...guest);
   } else if (values["wsl-path"]) {
     throw new Error("--wsl-path requires --wsl");
   }
-  requireBuildSpace(snapshots, Number(values["min-free-gib"]));
   for (const { name, available } of snapshots) deps.report(`${name}: ${(Number(available) / Number(GiB)).toFixed(1)} GiB free`);
   if (!command.length) return 0;
   const result = deps.spawn(command[0], command.slice(1), { stdio: "inherit" });

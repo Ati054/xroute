@@ -407,6 +407,9 @@ func subscriptionCatalogGenerationAge(root, generation string) (time.Time, error
 // normal mutation/subscription/configuration coordination. All graph and listing
 // validation completes before any cache eviction or filesystem deletion.
 func (server *Server) pruneSubscriptionCatalogs(ctx context.Context) (subscriptionCatalogRetentionReport, error) {
+	if err := server.pruneUnusedStandalonePointers(ctx); err != nil {
+		return subscriptionCatalogRetentionReport{}, err
+	}
 	return server.pruneSubscriptionCatalogGenerations(ctx, nil)
 }
 

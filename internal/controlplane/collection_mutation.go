@@ -64,6 +64,10 @@ func (server *Server) createCollectionItem(response http.ResponseWriter, request
 		server.writeErrorResponse(response, request, http.StatusUnprocessableEntity, "invalid_id", "Entity ID format is invalid.")
 		return
 	}
+	if collection == "subscriptions" && item["source_kind"] == "server" {
+		server.createStandaloneServer(response, request, fmt.Sprint(payload["sub"]), item)
+		return
+	}
 
 	if !server.tryLockDraftConfiguration(response, request) {
 		return
@@ -157,6 +161,18 @@ func (server *Server) updateCollectionItem(response http.ResponseWriter, request
 				}
 			}
 		}
+	}
+	if collection == "subscriptions" {
+		previous, _ := items[index].(map[string]any)
+		if subscriptionUsesLocalImport(previous) && subscriptionText(item["file_source_id"]) != subscriptionText(previous["file_source_id"]) {
+			server.writeErrorResponse(response, request, http.StatusConflict, "subscription_source_changed", "Reload the file subscription before editing it.")
+			return
+		}
+		if kind, supplied := item["source_kind"]; supplied && kind != previous["source_kind"] && (kind != "url" || previous["source_kind"] != nil) {
+			server.writeErrorResponse(response, request, http.StatusConflict, "subscription_source_changed", "Create a new subscription to change its source type.")
+			return
+		}
+		item["source_kind"], item["file_source_id"] = previous["source_kind"], previous["file_source_id"]
 	}
 	if collection == "transports" {
 		if err := server.prepareConnectionBinding(config, item); err != nil {
@@ -323,8 +339,35 @@ func (server *Server) prepareEntitySecrets(collection string, item map[string]an
 		item["hysteria2_password_secret_ref"] = hysteriaRef
 		delete(item, "generate_hysteria2_password")
 	case "subscriptions":
+		delete(item, "server_link")
 		rawURL, supplied := item["url"]
 		delete(item, "url")
+		switch item["source_kind"] {
+		case "file", "server":
+			if supplied {
+				return nil, nil, errors.New("file subscription cannot have a URL")
+			}
+			if create {
+				token, err := randomURLToken(16)
+				if err != nil {
+					return nil, nil, err
+				}
+				item["file_source_id"] = token
+			}
+			delete(item, "url_secret_ref")
+			for _, field := range []string{"refresh_hours", "refresh_minutes", "refresh_via_direct", "refresh_via_vpn", "refresh_via_active_outbounds", "refresh_via_independent_reserves"} {
+				delete(item, field)
+			}
+		case "url", nil:
+			// Preserve the existing URL source revision representation.
+			delete(item, "source_kind")
+		default:
+			return nil, nil, errors.New("subscription source type is invalid")
+		}
+		if subscriptionUsesLocalImport(item) {
+			break
+		}
+		delete(item, "file_source_id")
 		reference := stringDefault(item["url_secret_ref"], "subscriptions/"+entityID+".url")
 		if !validSecretReference(reference) {
 			return nil, nil, errors.New("subscription URL secret reference is invalid")

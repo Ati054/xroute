@@ -117,17 +117,18 @@ func TestResponseCacheAgesTTLAndServesBoundedStale(t *testing.T) {
 	query := dnsQuery(0x1111, "api.example.com")
 	response := dnsAResponse(query, 60)
 	base := time.Unix(1000, 0)
+	response[3] |= 0x20 // Authenticated Data from the upstream validator.
 	cache.putOwned("key", response, time.Minute, base)
 
 	cached, ok := cache.get("key", []byte{0x22, 0x22}, base.Add(10*time.Second))
-	if !ok || responseTTL(cached) != 50*time.Second {
+	if !ok || responseTTL(cached) != 50*time.Second || cached[3]&0x20 == 0 {
 		t.Fatalf("aged cache response: ok=%v TTL=%s", ok, responseTTL(cached))
 	}
 	if _, ok := cache.get("key", query[:2], base.Add(61*time.Second)); ok {
 		t.Fatal("expired response remained fresh")
 	}
 	stale, ok := cache.getStale("key", []byte{0x33, 0x33}, base.Add(61*time.Second))
-	if !ok || responseTTL(stale) != 30*time.Second {
+	if !ok || responseTTL(stale) != 30*time.Second || stale[3]&0x20 != 0 {
 		t.Fatalf("stale cache response: ok=%v TTL=%s", ok, responseTTL(stale))
 	}
 }
@@ -329,6 +330,7 @@ func TestDoHUsesHTTP2AndReusesTLSConnection(t *testing.T) {
 			return
 		}
 		writer.Header().Set("Content-Type", "application/dns-message")
+		writer.Header().Set("Age", "50")
 		_, _ = writer.Write(dnsAResponse(query, 60))
 	}))
 	server.EnableHTTP2 = true
@@ -360,8 +362,12 @@ func TestDoHUsesHTTP2AndReusesTLSConnection(t *testing.T) {
 	doh.transport.TLSClientConfig.RootCAs = roots
 	defer doh.close()
 	for id := uint16(1); id <= 2; id++ {
-		if _, err := doh.exchange(context.Background(), dnsQuery(id, "example.com")); err != nil {
+		answer, err := doh.exchange(context.Background(), dnsQuery(id, "example.com"))
+		if err != nil {
 			t.Fatal(err)
+		}
+		if ttl := responseTTL(answer); ttl != 10*time.Second {
+			t.Fatalf("DoH answer TTL after HTTP Age: %s", ttl)
 		}
 	}
 	if got := protocol.Load(); got != 2 {

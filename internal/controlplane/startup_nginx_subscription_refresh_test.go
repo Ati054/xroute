@@ -28,8 +28,10 @@ func TestStartupNginxUpgradesSubscriptionRefreshWithoutApply(t *testing.T) {
 			if strings.Count(updated, "gzip on;") != 1 {
 				t.Fatal("startup static compression missing")
 			}
-			if !strings.Contains(updated, ordinary) || strings.Count(updated, "proxy_read_timeout 180s;") != 1 ||
-				strings.Count(updated, "Authorization $http_authorization;") != 3 {
+			if !strings.Contains(updated, ordinary) || strings.Count(updated, "proxy_read_timeout 180s;") != 2 ||
+				strings.Count(updated, "Authorization $http_authorization;") != 4 ||
+				strings.Count(updated, "location = /api/v1/subscriptions/import {") != 1 ||
+				strings.Count(updated, "client_max_body_size 9m;") != 1 {
 				t.Fatal("startup refresh policy missing or ordinary policy changed")
 			}
 			if strings.Count(updated, "location = /api/v1/recovery/backups/upload {") != 1 ||

@@ -49,8 +49,15 @@ func BuildXrayOutboundSource(config map[string]any, nodes []map[string]any, read
 		}
 		protocol := textDefault(node["protocol"], "vless")
 		var outbound map[string]any
-		switch protocol {
-		case "routeros-wireguard":
+		reference := textValue(node["native_xray_secret_ref"])
+		switch {
+		case reference != "":
+			definition, err := readXraySubscriptionOutbound(reference, tag, readSecret)
+			if err != nil {
+				return nil, err
+			}
+			outbound = map[string]any{"type": "xray-subscription", "tag": tag, "definition": definition}
+		case protocol == "routeros-wireguard":
 			address, err := netip.ParseAddr(textValue(node["source_address"]))
 			if err != nil || !address.Is4() {
 				continue
@@ -58,9 +65,9 @@ func BuildXrayOutboundSource(config map[string]any, nodes []map[string]any, read
 			outbound = map[string]any{
 				"type": "direct", "tag": tag, "inet4_bind_address": address.String(), "bind_address_no_port": true,
 			}
-		case "xray-reverse":
+		case protocol == "xray-reverse":
 			outbound = map[string]any{"type": "direct", "tag": tag}
-		case "hysteria2":
+		case protocol == "hysteria2":
 			reference := textValue(node["password_secret_ref"])
 			if reference == "" {
 				continue
@@ -86,6 +93,9 @@ func BuildXrayOutboundSource(config map[string]any, nodes []map[string]any, read
 			if tls := objectValue(node["tls"]); len(tls) != 0 {
 				outbound["tls"] = cloneJSONMap(tls)
 			}
+			if hop := objectValue(node["udp_hop"]); len(hop) != 0 {
+				outbound["udp_hop"] = cloneJSONMap(hop)
+			}
 			if obfs := objectValue(node["obfs"]); len(obfs) != 0 {
 				reference := textValue(node["obfs_password_secret_ref"])
 				if reference == "" {
@@ -97,7 +107,7 @@ func BuildXrayOutboundSource(config map[string]any, nodes []map[string]any, read
 				}
 				outbound["obfs"] = map[string]any{"type": "salamander", "password": password}
 			}
-		case "vless":
+		case protocol == "vless":
 			reference := textValue(node["uuid_secret_ref"])
 			if reference == "" {
 				continue
@@ -223,6 +233,10 @@ func policyCandidateGroups(policy map[string]any, nodes []map[string]any) []poli
 	groups := make([]policyCandidateGroup, 0, len(selectors))
 	for _, selector := range selectors {
 		kind, value, _ := strings.Cut(selector, ":")
+		var matchGroup func(map[string]any) bool
+		if kind == "group" && definedGroups[value] != nil {
+			matchGroup = subscriptionNodeGroupMatcher(definedGroups[value])
+		}
 		members := make([]string, 0)
 		for _, node := range nodes {
 			if node["enabled"] == false {
@@ -237,9 +251,7 @@ func policyCandidateGroups(policy map[string]any, nodes []map[string]any) []poli
 			}
 			matches := false
 			if kind == "group" {
-				if group, exists := definedGroups[value]; exists {
-					matches = subscriptionNodeGroupMatches(group, node)
-				}
+				matches = matchGroup != nil && matchGroup(node)
 			} else {
 				matches = locationSelectorMatches(kind, value, node, policyAllKnownCountries)
 			}
@@ -256,6 +268,31 @@ func policyCandidateGroups(policy map[string]any, nodes []map[string]any) []poli
 	// the working shortlist, not the inventory: otherwise failed reserves cannot
 	// be replaced and better nodes outside the first N are never discovered.
 	return groups
+}
+
+func subscriptionNodeGroupMatcher(group map[string]any) func(map[string]any) bool {
+	_, hasInclude := group["name_include"]
+	_, hasExclude := group["name_exclude"]
+	if !hasInclude && !hasExclude {
+		return func(node map[string]any) bool { return subscriptionNodeGroupMatches(group, node) }
+	}
+	include, includeErr := ParseNodeNameFilter(textValue(group["name_include"]))
+	exclude, excludeErr := ParseNodeNameFilter(textValue(group["name_exclude"]))
+	subscriptions := stringSlice(group["subscription_ids"])
+	countries := stringSlice(group["countries"])
+	protocols := stringSlice(group["protocols"])
+	return func(node map[string]any) bool {
+		source := textValue(node["subscription_id"])
+		if includeErr != nil || excludeErr != nil || source == "" || node["source_type"] == "standalone-server" ||
+			len(include)+len(exclude)+len(subscriptions)+len(countries)+len(protocols) == 0 {
+			return false
+		}
+		if !subscriptionNodeInScope(subscriptions, countries, protocols, node) {
+			return false
+		}
+		label := normalizeFilterName(textValue(node["label"]))
+		return matchesNodeNameFilter(label, include, true) && !matchesNodeNameFilter(label, exclude, false)
+	}
 }
 
 func normalizeLocationSelector(value string) string {
@@ -323,6 +360,20 @@ func normalizeLocationSelector(value string) string {
 // current inventory after every refresh. Empty filters never claim all nodes;
 // an explicit "*" subscription filter claims nodes from every feed.
 func subscriptionNodeGroupMatches(group, node map[string]any) bool {
+	if node["source_type"] == "standalone-server" {
+		return false
+	}
+	if id := textValue(group["provider_group_id"]); id != "" {
+		mode := textValue(group["provider_mode"])
+		for _, imported := range objectSlice(node["provider_groups"]) {
+			if textValue(imported["id"]) != id || textValue(imported["mode"]) != mode {
+				continue
+			}
+			member := textValue(group["provider_member"])
+			return mode == "urltest" && member == "" || mode == "selector" && member != "" && member == textValue(node["selection_key"])
+		}
+		return false
+	}
 	subscriptionIDs := stringSlice(group["subscription_ids"])
 	countries := stringSlice(group["countries"])
 	protocols := stringSlice(group["protocols"])
@@ -336,16 +387,7 @@ func subscriptionNodeGroupMatches(group, node map[string]any) bool {
 	if len(subscriptionIDs)+len(countries)+len(protocols)+len(nameTokens) == 0 {
 		return false
 	}
-	if len(subscriptionIDs) != 0 {
-		subscriptionID := textValue(node["subscription_id"])
-		if subscriptionID == "" || (!stringInSlice(subscriptionIDs, "*") && !stringInSlice(subscriptionIDs, subscriptionID)) {
-			return false
-		}
-	}
-	if len(countries) != 0 && !stringInSlice(countries, strings.ToUpper(textValue(node["country"]))) {
-		return false
-	}
-	if len(protocols) != 0 && !stringInSlice(protocols, strings.ToLower(textValue(node["protocol"]))) {
+	if !subscriptionNodeInScope(subscriptionIDs, countries, protocols, node) {
 		return false
 	}
 	excluded := strings.TrimSpace(textValue(group["name_excludes"]))
@@ -372,6 +414,25 @@ func subscriptionNodeGroupMatches(group, node map[string]any) bool {
 	return true
 }
 
+func subscriptionNodeInScope(subscriptions, countries, protocols []string, node map[string]any) bool {
+	source := textValue(node["subscription_id"])
+	return (len(subscriptions) == 0 || source != "" && (stringInSlice(subscriptions, "*") || stringInSlice(subscriptions, source))) &&
+		(len(countries) == 0 || stringInSlice(countries, strings.ToUpper(textValue(node["country"])))) &&
+		(len(protocols) == 0 || stringInSlice(protocols, strings.ToLower(textValue(node["protocol"]))) ||
+			stringInSlice(protocols, strings.ToLower(subscriptionNodeDisplayProtocol(node))))
+}
+
+func subscriptionNodeDisplayProtocol(node map[string]any) string {
+	if display := textValue(node["display_protocol"]); display != "" {
+		return display
+	}
+	protocol := textValue(node["protocol"])
+	if reality := objectValue(objectValue(node["tls"])["reality"]); protocol == "vless" && reality != nil && reality["enabled"] != false {
+		return "reality"
+	}
+	return protocol
+}
+
 var groupNameVariationReplacer = strings.NewReplacer("\ufe0e", "", "\ufe0f", "")
 
 func normalizedGroupName(value string) string {
@@ -395,7 +456,8 @@ func locationSelectorMatches(kind, value string, node map[string]any, allKnown m
 	case "reverse":
 		return sourceType == "xray-reverse" && textValue(node["reverse_vless_id"]) == value
 	}
-	if sourceType == "routeros-wireguard" || sourceType == "xray-reverse" {
+	if sourceType == "routeros-wireguard" || sourceType == "xray-reverse" ||
+		sourceType == "standalone-server" && kind != "location" {
 		return false
 	}
 	country := strings.ToUpper(textValue(node["country"]))

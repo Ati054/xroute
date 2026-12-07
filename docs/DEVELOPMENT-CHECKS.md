@@ -66,10 +66,14 @@ reusing an already accepted pair must not earn the second confirmation.
 
 ## Upgrade From Existing Installations
 
-Before publishing the first XRoute release, qualify an in-place update from a
-populated SB Gateway installation using the exact release archive. Rebranding
-must not require reinstalling the container, rerunning bootstrap, resetting
-settings, renaming managed RouterOS objects or reconfiguring clients.
+For every release, qualify an in-place update from the preceding public
+release on a populated installation. Use the same AMD64 and ARM64 archives
+and checksums intended for publication. Exercise clean offline installation
+separately. Include stable RouterOS and, on CHR, the supported long-term
+release. For a build that changes legacy compatibility, also test from a
+populated SB Gateway installation. The existing installation must update
+without reinstalling the container, rerunning bootstrap, resetting settings,
+renaming managed RouterOS objects or reconfiguring clients.
 
 Capture a private baseline and compare the following after update, restart and
 a subsequent ordinary Apply:
@@ -83,9 +87,11 @@ a subsequent ordinary Apply:
 
 Verify rollback to the previous image with its saved state. Compare normalized
 user settings separately from versioned runtime metadata, which may legitimately
-change. Preserve pending drafts without applying them during startup. A
-successful fresh installation or source test does not qualify this upgrade;
-retain the runtime result privately and do not mark it passed before execution.
+change. Preserve pending drafts without applying them during startup. Check a
+rejected or interrupted upload with a working image already installed. Exercise
+a post-upgrade subscription refresh and use the selected route from a client.
+Keep the archive hashes, target firmware and results of installation, update and
+rollback together in the private verification record.
 
 ## Public Release History
 
@@ -232,6 +238,9 @@ confirms that missing live TCP/UDP listeners still fail readiness. With
 GeoIP database and verifies that a missing asset rejects activation without
 publishing the candidate or restarting processes. It requires no external
 network access and does not alter the running core or generated configuration.
+`TestSubscriptionXrayWorkerExitClassification` also exercises an actual Linux
+subprocess exit and signal to verify that an interrupted import validator does
+not classify subscription nodes as invalid.
 
 The release-hygiene workflow has an independent Go quality job:
 
@@ -241,9 +250,10 @@ The release-hygiene workflow has an independent Go quality job:
 - `CGO_ENABLED=1 go test -race ./... -count=1 -timeout=15m`;
 - govulncheck v1.8.0, `govulncheck ./...`.
 
-Its Go version matches the gateway build toolchain pinned in `Dockerfile`;
-update both pins and the laboratory packaging image together. All three use
-Go 1.27.4; Go 1.27.3 and earlier images have known standard-library
+The public-source, Go quality and live CDN feed jobs all use the same Go
+version as the gateway and Xray build images in `Dockerfile`. Update the CI
+pins, Dockerfile pins and laboratory packaging image together. They use
+Go 1.27.4. Go 1.27.3 and earlier images have known standard-library
 vulnerabilities that a source scan under a newer host Go cannot detect.
 Ubuntu's C compiler is required only for race
 instrumentation. Production gateway binaries remain `CGO_ENABLED=0`. Analysis

@@ -4,6 +4,7 @@ import { readFile } from "node:fs/promises";
 import test from "node:test";
 import ts from "typescript";
 import { normalizeLocalizedSource } from "./source-localization.mjs";
+import { matchesFilterName, normalizeFilterName, parseNodeNameFilter } from "../app/node-name-filter.ts";
 
 const page = normalizeLocalizedSource(await readConsoleSource());
 const routing = page.slice(page.indexOf("function Routing("), page.indexOf("function Connections("));
@@ -68,19 +69,34 @@ test("expanded policy uses the full selected inventory, not the capped runtime p
 
 test("selection expansion retains every matching server, including more than ten, in selection order", () => {
   const parsed = ts.createSourceFile("page.tsx", page, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
-  const names = ["selectorNodeIds", "orderedCandidateNodeIds", "nodeMatchesUserGroup", "decodeCitySelectionToken", "normalizedSelectorLabel", "selectorLocationName"];
+  const names = ["selectorNodeIds", "orderedCandidateNodeIds", "nodeMatchesUserGroup", "nodeMatchesProtocolFilter", "usesNameFilter", "filteredNodeMatcher", "decodeCitySelectionToken", "normalizedSelectorLabel", "selectorLocationName"];
   const source = parsed.statements.filter(node => ts.isFunctionDeclaration(node) && names.includes(node.name?.text)).map(node => node.getText(parsed)).join("\n");
   const compiled = ts.transpileModule(source, { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText;
-  const expand = new Function("asText", "asStringList", "regionIdForCountry", `${compiled}; return orderedCandidateNodeIds;`)(
+  const expand = new Function("asText", "asStringList", "regionIdForCountry", "parseNodeNameFilter", "normalizeFilterName", "matchesFilterName", `${compiled}; return orderedCandidateNodeIds;`)(
     (value, fallback = "") => typeof value === "string" ? value : fallback,
     value => Array.isArray(value) ? value.filter(item => typeof item === "string") : [],
     country => country === "SE" ? "europe" : "other",
+    parseNodeNameFilter, normalizeFilterName, matchesFilterName,
   );
   const nodes = Array.from({ length: 18 }, (_, index) => ({ id: `node-${index}`, country: "SE", city: "Malmö", location_key: `loc-${index}` }));
   const order = ["reverse:home", "city:SE:Malm%C3%B6", "country:SE", "wireguard:wg"];
   assert.deepEqual(expand(order, nodes, [{ id: "wg" }], [{ id: "home" }]), ["reverse:home", ...nodes.map(node => node.id), "wireguard:wg"]);
   assert.deepEqual(expand(["region:europe"], nodes, [], []), nodes.map(node => node.id));
   assert.deepEqual(expand(["group:sweden"], nodes, [], [], [{ id: "sweden", countries: ["SE"] }]), nodes.map(node => node.id));
+  assert.deepEqual(expand(["group:filter"], [
+    { id: "exact", label: "Berlin", subscription_id: "feed" },
+    { id: "longer", label: "Berlin 2", subscription_id: "feed" },
+    { id: "partial", label: "Amsterdam", subscription_id: "feed" },
+    { id: "excluded", label: "Amsterdam (Testing)", subscription_id: "feed" },
+    { id: "standalone", label: "Berlin", subscription_id: "server", source_type: "standalone-server" },
+  ], [], [], [{id: "filter", name_include: '"Berlin" | DAM', name_exclude: "test"}]), ["exact", "partial"]);
+  const protocolNodes = [
+    { id: "tls", protocol: "vless", subscription_id: "feed" },
+    { id: "reality", protocol: "reality", subscription_id: "feed" },
+    { id: "hy2", protocol: "hysteria2", subscription_id: "feed" },
+  ];
+  assert.deepEqual(expand(["group:filter"], protocolNodes, [], [], [{id: "filter", name_include: "", protocols: ["vless"]}]), ["tls", "reality"]);
+  assert.deepEqual(expand(["group:filter"], protocolNodes, [], [], [{id: "filter", name_include: "", protocols: ["reality"]}]), ["reality"]);
   assert.deepEqual(
     expand([`city:CA:${encodeURIComponent("🇨🇦 ⭐️ Канада")}`], [
       { id: "canada", country: "CA", city: "🇨🇦 ⚡️ ⭐️ Канада", location_key: "canada" },
@@ -92,7 +108,7 @@ test("selection expansion retains every matching server, including more than ten
 
 test("user groups match multiple emoji tokens across presentation variants", () => {
   const parsed = ts.createSourceFile("page.tsx", page, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
-  const source = parsed.statements.find(node => ts.isFunctionDeclaration(node) && node.name?.text === "nodeMatchesUserGroup")?.getText(parsed);
+  const source = parsed.statements.filter(node => ts.isFunctionDeclaration(node) && ["usesNameFilter", "nodeMatchesUserGroup", "nodeMatchesProtocolFilter"].includes(node.name?.text)).map(node => node.getText(parsed)).join("\n");
   assert.ok(source);
   const compiled = ts.transpileModule(source, { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText;
   const matches = new Function("asText", "asStringList", `${compiled}; return nodeMatchesUserGroup;`)(
@@ -111,11 +127,13 @@ test("user groups match multiple emoji tokens across presentation variants", () 
   assert.equal(matches({ subscription_ids: [], countries: ["CA"] }, { country: "CA" }), true);
 });
 
-test("rule-based group editor offers all subscriptions and provider-neutral examples", async () => {
+test("node filter is available next to both node views and replaces the rule-based group editor", async () => {
   const source = await readConsoleSource();
   assert.match(source, /<option value="\*">\{tr\("Все подписки"\)\}<\/option>/);
-  assert.match(source, /<option value="">\{tr\("Любой источник \(старое правило\)"\)\}<\/option>/);
-  assert.match(source, /subscription_ids: \[newSubscription\]/);
+  assert.match(source, /setNodeView\("filter"\)/);
+  assert.match(source, /tr\("Совпадение"\)/);
+  assert.match(source, /tr\("Исключение"\)/);
+  assert.doesNotMatch(source, /SubscriptionNodeGroupEditor|subscription-custom-groups/);
   assert.doesNotMatch(source, /placeholder="⚡, ⭐"/);
   assert.doesNotMatch(source, /Например: для мобильных операторов/);
 });

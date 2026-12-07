@@ -21,6 +21,14 @@ function Assert-ProjectChildPath([string]$Path) {
     if (-not $resolved.StartsWith($projectRoot + [System.IO.Path]::DirectorySeparatorChar, [System.StringComparison]::OrdinalIgnoreCase)) {
         throw "Refusing to clean a path outside the project workspace: $resolved"
     }
+    $ancestor = $resolved
+    while ($ancestor -ne $projectRoot) {
+        if ((Test-Path -LiteralPath $ancestor) -and
+            ((Get-Item -Force -LiteralPath $ancestor).Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+            throw "Refusing to traverse a link during cleanup: $ancestor"
+        }
+        $ancestor = Split-Path -LiteralPath $ancestor
+    }
     return $resolved
 }
 
@@ -34,25 +42,21 @@ function Get-DirectoryBytes([string]$Path) {
 
 $targets = [System.Collections.Generic.List[string]]::new()
 foreach ($relativePath in @(
-    ".tmp",
-    "output",
     ".next",
     ".npm-cache",
-    ".cache-release",
     "coverage",
     "out",
-    ".vinext",
-    ".browser-test",
-    ".playwright-cli",
-    ".playwright-daemon"
+    ".vinext"
 )) {
     $targets.Add((Resolve-ProjectPath $relativePath))
 }
 
 $publicSourceRoot = Assert-ProjectChildPath (Resolve-ProjectPath $PublicSourceDirectory)
 if (Test-Path -LiteralPath $publicSourceRoot -PathType Container) {
-    foreach ($repository in Get-ChildItem -LiteralPath $publicSourceRoot -Directory -Filter "sb-gateway-*-source") {
-        foreach ($generatedName in @("node_modules", ".next", "out", ".vinext", ".npm-cache", ".tmp")) {
+    $snapshots = Get-ChildItem -LiteralPath $publicSourceRoot -Directory |
+        Where-Object Name -Match '^(xroute|sb-gateway)-\d+\.\d+\.\d+(-rc\.[1-9]\d*)?-source$'
+    foreach ($repository in $snapshots) {
+        foreach ($generatedName in @("node_modules", ".next", "out", ".vinext", ".npm-cache")) {
             $targets.Add((Join-Path $repository.FullName $generatedName))
         }
     }
@@ -67,6 +71,12 @@ $removedCount = 0
 foreach ($candidate in $targets | Sort-Object -Unique) {
     $target = Assert-ProjectChildPath $candidate
     if (-not (Test-Path -LiteralPath $target)) { continue }
+    if (-not (Test-Path -LiteralPath $target -PathType Container)) {
+        throw "Expected a generated directory at: $target"
+    }
+    if (Get-ChildItem -LiteralPath $target -Recurse -Force -Attributes ReparsePoint | Select-Object -First 1) {
+        throw "Refusing to clean a directory containing links: $target"
+    }
 
     $bytes = Get-DirectoryBytes $target
     if ($PSCmdlet.ShouldProcess($target, "Remove reproducible build artifacts")) {

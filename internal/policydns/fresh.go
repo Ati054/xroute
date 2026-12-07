@@ -9,8 +9,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/miekg/dns"
 	"github.com/Ati054/xroute/internal/netpolicy"
+	"github.com/miekg/dns"
 )
 
 // FreshResolverConfig describes one encrypted recursive upstream. It is kept
@@ -292,5 +292,8 @@ func (resolver *FreshResolver) reply(writer dns.ResponseWriter, request *dns.Msg
 	response := new(dns.Msg)
 	response.SetReply(request)
 	response.Rcode = code
+	if opt := request.IsEdns0(); opt != nil && opt.Version() == 0 {
+		response.SetEdns0(dns.DefaultMsgSize, opt.Do())
+	}
 	_ = writer.WriteMsg(response)
 }

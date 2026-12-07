@@ -3,7 +3,6 @@ package controlplane
 import (
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
@@ -72,6 +71,9 @@ func parseVLESSLink(link, entityID string, providerLink bool) (map[string]any, s
 	if err != nil {
 		return nil, "", errors.New("VLESS reserve query is invalid")
 	}
+	if !providerLink && query.Has("fm") {
+		return nil, "", errors.New("independent VLESS reserves do not support FinalMask")
+	}
 	one := func(name, fallback string) string {
 		if values, exists := query[name]; exists && len(values) > 0 {
 			return values[0]
@@ -133,6 +135,11 @@ func parseVLESSLink(link, entityID string, providerLink bool) (map[string]any, s
 		}
 		if security == "reality" {
 			publicKey := one("pbk", "")
+			if providerLink {
+				if err := validateXraySubscriptionReality(map[string]any{"publicKey": publicKey, "shortId": one("sid", "")}); err != nil {
+					return nil, "", err
+				}
+			}
 			if publicKey == "" {
 				return nil, "", errors.New("Reality VLESS reserve has no public key")
 			}
@@ -239,14 +246,12 @@ func reserveTransport(kind, hostname string, query url.Values) (map[string]any, 
 			return nil, errors.New("VLESS XHTTP reserve mode is invalid")
 		}
 		padding := firstNonEmpty(one("x_padding_bytes", ""), one("xPaddingBytes", ""), "100-1000")
-		if rawExtra := one("extra", ""); rawExtra != "" {
-			extra := map[string]any{}
-			if json.Unmarshal([]byte(rawExtra), &extra) != nil {
-				return nil, errors.New("VLESS XHTTP reserve extra options are invalid")
-			}
-			if value, exists := extra["xPaddingBytes"]; exists {
-				padding = fmt.Sprint(value)
-			}
+		extra, err := readSubscriptionXHTTPExtra(query)
+		if err != nil {
+			return nil, errors.New("VLESS XHTTP reserve extra options are invalid")
+		}
+		if value, exists := extra["xPaddingBytes"]; exists {
+			padding = fmt.Sprint(value)
 		}
 		match := xhttpPaddingPattern.FindStringSubmatch(padding)
 		if len(match) == 0 {

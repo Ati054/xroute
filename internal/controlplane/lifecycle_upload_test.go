@@ -6,13 +6,126 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/Ati054/xroute/internal/managedidentity"
 )
+
+func TestLifecycleUploadReceiptDurabilityPrecedesPruning(t *testing.T) {
+	for _, afterRename := range []bool{false, true} {
+		t.Run(map[bool]string{false: "receipt-write-failed", true: "receipt-sync-failed"}[afterRename], func(t *testing.T) {
+			root := t.TempDir()
+			prefix := managedidentity.Literal("xroute-upload-")
+			old := filepath.Join(root, prefix+"0000000000000000.tar")
+			next := filepath.Join(root, prefix+"1111111111111111.tar")
+			receipt := filepath.Join(root, "receipt")
+			write := func(path, value string) {
+				t.Helper()
+				if err := os.WriteFile(path, []byte(value), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			check := func(path, value string) {
+				t.Helper()
+				b, err := os.ReadFile(path)
+				if err != nil || string(b) != value {
+					t.Fatalf("missing or changed %s: %v", filepath.Base(path), err)
+				}
+			}
+			temp := filepath.Join(root, lifecycleIncomingImage)
+			write(old, "first")
+			write(receipt, "first")
+			write(temp, "second")
+			failure := errors.New("injected receipt failure")
+			_, err := publishLifecycleUpload(temp, next, func() error {
+				check(next, "second")
+				check(old, "first")
+				if afterRename {
+					write(receipt, "second")
+				}
+				return failure
+			})
+			if !errors.Is(err, failure) {
+				t.Fatalf("publication: %v", err)
+			}
+			check(old, "first")
+			check(next, "second")
+			if afterRename {
+				check(receipt, "second")
+			} else {
+				check(receipt, "first")
+			}
+			write(temp, "second")
+			removed, err := publishLifecycleUpload(temp, next, func() error { write(receipt, "second"); return nil })
+			if err != nil || removed != 1 {
+				t.Fatalf("retry removed %d: %v", removed, err)
+			}
+			check(next, "second")
+			check(receipt, "second")
+			if _, err := os.Lstat(old); !errors.Is(err, os.ErrNotExist) {
+				t.Fatal("old archive survived durable replacement")
+			}
+		})
+	}
+}
+
+func TestLifecycleUploadLeaseProtectsLiveStageAndRecoversAfterClose(t *testing.T) {
+	root := t.TempDir()
+	openLock := func() *os.File {
+		t.Helper()
+		f, err := os.OpenFile(filepath.Join(root, "lock"), os.O_CREATE|os.O_RDWR, 0600)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return f
+	}
+	first, second := openLock(), openLock()
+	defer second.Close()
+	if busy, err := tryImageUploadLock(first); busy || err != nil {
+		t.Fatalf("first lease: busy %v, %v", busy, err)
+	}
+	stage, err := openLifecycleIncoming(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = stage.WriteString("partial"); err != nil {
+		t.Fatal(err)
+	}
+	if busy, err := tryImageUploadLock(second); !busy || err != nil {
+		t.Fatalf("overlapping lease: busy %v, %v", busy, err)
+	}
+	if err := stage.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := first.Close(); err != nil {
+		t.Fatal(err)
+	}
+	legacy := filepath.Join(root, ".upload-123.tmp")
+	if err := os.WriteFile(legacy, []byte("legacy"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if busy, err := tryImageUploadLock(second); busy || err != nil {
+		t.Fatalf("replacement lease: busy %v, %v", busy, err)
+	}
+	fresh, err := openLifecycleIncoming(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fresh.Close()
+	info, err := fresh.Stat()
+	if err != nil || info.Size() != 0 {
+		t.Fatal("stale upload was not cleared")
+	}
+	if b, err := os.ReadFile(legacy); err != nil || string(b) != "legacy" {
+		t.Fatal("legacy upload was disturbed")
+	}
+}
 
 func TestLifecycleImageUploadPreflightExplainsMissingStorageBeforeBodyUpload(t *testing.T) {
 	server := newTestServer(t)

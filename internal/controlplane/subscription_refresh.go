@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"crypto/tls"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -30,9 +31,12 @@ const (
 )
 
 func isSubscriptionRefreshRequest(request *http.Request) bool {
-	return request.Method == http.MethodPost &&
-		strings.HasPrefix(request.URL.Path, apiPrefix+"/subscriptions/") &&
-		strings.HasSuffix(request.URL.Path, "/refresh")
+	if request.Method != http.MethodPost && request.Method != http.MethodPut {
+		return false
+	}
+	path, sub := strings.CutPrefix(request.URL.Path, apiPrefix+"/subscriptions/")
+	id, refresh := strings.CutSuffix(path, "/refresh")
+	return sub && refresh && entityIDPattern.MatchString(id)
 }
 
 type subscriptionFetchFunc func(context.Context, string, int) ([]byte, http.Header, error)
@@ -41,6 +45,8 @@ type subscriptionExitSelector func(context.Context, map[string]any, string) erro
 
 type subscriptionRefreshChannel struct {
 	Kind, Outbound, Label string
+	validator             subscriptionHTTPValidator
+	unchanged             bool
 }
 
 type subscriptionCommitError struct{ err error }
@@ -104,18 +110,7 @@ func newSubscriptionFetcher() subscriptionFetchFunc {
 		if err != nil || parsed.Scheme != "https" || parsed.Hostname() == "" || parsed.User != nil {
 			return nil, nil, &subscriptionParseError{code: "invalid_scheme", message: "Subscription URL must use HTTPS without embedded credentials."}
 		}
-		request, err := http.NewRequestWithContext(ctx, http.MethodGet, parsed.String(), nil)
-		if err != nil {
-			return nil, nil, &subscriptionParseError{code: "invalid_scheme", message: "Subscription URL is invalid."}
-		}
-		request.Header.Set("Accept", "text/plain, application/json;q=0.9, */*;q=0.1")
-		request.Header.Set("User-Agent", "sb-gateway-subscription/1")
-		response, err := client.Do(request)
-		if err != nil {
-			return nil, nil, &subscriptionParseError{code: "unavailable", message: "Subscription provider is unavailable."}
-		}
-		defer response.Body.Close()
-		return readSubscriptionResponse(response, maxBytes)
+		return fetchSubscriptionRepresentations(ctx, client, parsed.String(), "", maxBytes)
 	}
 }
 
@@ -150,19 +145,97 @@ func newSubscriptionProxyFetcher() subscriptionProxyFetchFunc {
 		client := &http.Client{Transport: transport, CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
 			return errors.New("subscription redirects are disabled")
 		}}
-		request, err := http.NewRequestWithContext(ctx, http.MethodGet, requestURL.String(), nil)
+		return fetchSubscriptionRepresentations(ctx, client, requestURL.String(), originalHost, maxBytes)
+	}
+}
+
+// Prefer the native representation used by XRoute for OpenWrt. The retry
+// shares the original deadline, transport, destination and redirect policy.
+func fetchSubscriptionRepresentations(ctx context.Context, client *http.Client, target, originalHost string, maxBytes int) ([]byte, http.Header, error) {
+	exchange, _ := ctx.Value(subscriptionHTTPExchangeKey{}).(*subscriptionHTTPExchange)
+	for _, compatible := range []bool{false, true} {
+		request, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
 		if err != nil {
 			return nil, nil, &subscriptionParseError{code: "invalid_scheme", message: "Subscription URL is invalid."}
 		}
-		request.Host = originalHost
-		request.Header.Set("Accept", "text/plain, application/json;q=0.9, */*;q=0.1")
-		request.Header.Set("User-Agent", "sb-gateway-subscription/1")
+		if originalHost != "" {
+			request.Host = originalHost
+		}
+		if compatible {
+			request.Header.Set("Accept", "text/plain, application/octet-stream, */*")
+			request.Header.Set("User-Agent", "sb-gateway-subscription/1")
+		} else {
+			request.Header.Set("Accept", "application/json, text/plain;q=0.9, application/yaml;q=0.8, application/octet-stream;q=0.7, */*;q=0.5")
+			request.Header.Set("User-Agent", "XRoute/0.1 (Xray-core)")
+		}
+		if exchange != nil && exchange.prior.compatible == compatible && validSubscriptionETag(exchange.prior.etag) {
+			request.Header.Set("If-None-Match", exchange.prior.etag)
+		}
 		response, err := client.Do(request)
 		if err != nil {
-			return nil, nil, &subscriptionParseError{code: "unavailable", message: "Subscription provider is unavailable through the selected exit."}
+			return nil, nil, &subscriptionParseError{code: "unavailable", message: "Subscription provider is unavailable."}
 		}
-		defer response.Body.Close()
-		return readSubscriptionResponse(response, maxBytes)
+		if exchange != nil && response.StatusCode == http.StatusNotModified && request.Header.Get("If-None-Match") != "" {
+			response.Body.Close()
+			tags := response.Header.Values("ETag")
+			if len(tags) > 1 || (len(tags) == 1 && (!validSubscriptionETag(tags[0]) ||
+				strings.TrimPrefix(tags[0], "W/") != strings.TrimPrefix(exchange.prior.etag, "W/"))) {
+				return nil, nil, subscriptionContentError()
+			}
+			exchange.accepted, exchange.unchanged = exchange.prior, true
+			if len(tags) == 1 {
+				exchange.accepted.etag = tags[0]
+			}
+			return nil, response.Header.Clone(), nil
+		}
+		declined := !compatible && providerDeclinedSubscriptionFormat(response)
+		if declined {
+			response.Body.Close()
+			continue
+		}
+		body, headers, err := readSubscriptionResponse(response, maxBytes)
+		response.Body.Close()
+		if !compatible && err == nil && strings.HasPrefix(http.DetectContentType(body), "text/html;") {
+			continue
+		}
+		if exchange != nil && err == nil {
+			if tags := headers.Values("ETag"); len(tags) == 1 && validSubscriptionETag(tags[0]) {
+				exchange.accepted = subscriptionHTTPValidator{etag: tags[0], key: exchange.prior.key, compatible: compatible}
+			}
+		}
+		return body, headers, err
+	}
+	return nil, nil, subscriptionContentError()
+}
+
+func providerDeclinedSubscriptionFormat(response *http.Response) bool {
+	switch response.StatusCode {
+	case http.StatusNotAcceptable, http.StatusUnsupportedMediaType:
+		return true
+	case http.StatusUnprocessableEntity:
+		const limit = 4096
+		body, err := io.ReadAll(io.LimitReader(response.Body, limit+1))
+		if err != nil || len(body) > limit {
+			return false
+		}
+		var envelope struct {
+			Code  string          `json:"code"`
+			Error json.RawMessage `json:"error"`
+		}
+		if json.Unmarshal(body, &envelope) != nil {
+			return false
+		}
+		if envelope.Code != "" {
+			return envelope.Code == "invalid_content"
+		}
+		var detail struct {
+			Code string `json:"code"`
+		}
+		var shorthand string
+		return json.Unmarshal(envelope.Error, &detail) == nil && detail.Code == "invalid_content" ||
+			json.Unmarshal(envelope.Error, &shorthand) == nil && shorthand == "invalid_content"
+	default:
+		return false
 	}
 }
 
@@ -220,6 +293,12 @@ func (server *Server) refreshSubscription(response http.ResponseWriter, request 
 	if !ok {
 		return
 	}
+	fileUpload := request.Method == http.MethodPut
+	if fileUpload != subscriptionUsesLocalImport(subscription) ||
+		fileUpload && request.Header.Get("X-XRoute-File-Source") != subscriptionText(subscription["file_source_id"]) {
+		server.writeErrorResponse(response, request, http.StatusConflict, "subscription_source_changed", "Use the refresh action for this subscription source.")
+		return
+	}
 	ctx, cancel := context.WithDeadline(request.Context(), admissionStarted.Add(subscriptionDownloadTimeout(subscription)))
 	defer cancel()
 	if err := server.subscriptionMu.LockContext(ctx); err != nil {
@@ -232,14 +311,41 @@ func (server *Server) refreshSubscription(response http.ResponseWriter, request 
 	if !ok {
 		return
 	}
-	if mustSubscriptionSourceRevision(current) != mustSubscriptionSourceRevision(subscription) {
+	if mustSubscriptionSettingsRevision(current) != mustSubscriptionSettingsRevision(subscription) {
 		server.audit(request, fmt.Sprint(payload["sub"]), "subscriptions.refresh", "rejected", map[string]any{"id": subscriptionID, "error_type": "source_changed"})
 		server.writeErrorResponse(response, request, http.StatusConflict, "subscription_source_changed", "Subscription settings changed while refresh was waiting. Prior nodes remain unchanged; refresh the current subscription again.")
 		return
 	}
-	ctx = context.WithValue(ctx, subscriptionCatalogDraftGuardKey{}, mustSubscriptionSourceRevision(current))
-	importParent := context.WithValue(request.Context(), subscriptionCatalogDraftGuardKey{}, mustSubscriptionSourceRevision(current))
-	result, err := server.refreshSubscriptionWithContexts(importParent, ctx, current)
+	guard := mustSubscriptionSettingsRevision(current)
+	ctx = context.WithValue(ctx, subscriptionCatalogDraftGuardKey{}, guard)
+	importParent := context.WithValue(request.Context(), subscriptionCatalogDraftGuardKey{}, guard)
+	var result map[string]any
+	var err error
+	if fileUpload {
+		body, ok := server.readSubscriptionUpload(response, request, current)
+		if !ok {
+			return
+		}
+		if ctx.Err() != nil {
+			err = ctx.Err()
+		} else {
+			importContext, stopImport := context.WithTimeout(importParent, subscriptionCatalogImportTimeout)
+			defer stopImport()
+			var maxNodes int
+			maxNodes, err = subscriptionNodeLimit(current)
+			if err == nil && current["source_kind"] == "server" {
+				var link string
+				link, err = standaloneServerURI(string(body))
+				body = []byte(link)
+				maxNodes = 1
+			}
+			if err == nil {
+				result, err = server.importSubscriptionCatalog(importContext, current, body, nil, maxNodes, subscriptionRefreshChannel{Kind: "file"}, false)
+			}
+		}
+	} else {
+		result, err = server.refreshSubscriptionWithContexts(importParent, ctx, current)
+	}
 	if err != nil {
 		var unconfirmed subscriptionCatalogPublicationUnconfirmed
 		if errors.As(err, &unconfirmed) {
@@ -271,7 +377,9 @@ func (server *Server) refreshSubscription(response http.ResponseWriter, request 
 		server.subscriptionRefreshError(response, request, subscriptionID, fmt.Sprint(payload["sub"]), err)
 		return
 	}
-	server.audit(request, fmt.Sprint(payload["sub"]), "subscriptions.refresh", "ok", map[string]any{"id": subscriptionID, "nodes": result["nodes"], "fingerprint": result["fingerprint"]})
+	details := map[string]any{"id": subscriptionID, "fingerprint": result["fingerprint"]}
+	copySubscriptionResultDiagnostics(details, result)
+	server.audit(request, fmt.Sprint(payload["sub"]), "subscriptions.refresh", "ok", details)
 	server.writeJSON(response, http.StatusOK, result)
 }
 
@@ -295,13 +403,21 @@ func (server *Server) refreshSubscriptionWithContexts(importParent, networkParen
 	if err != nil {
 		return nil, errors.New("subscription URL is not provisioned")
 	}
-	maxNodes := 0
-	if value, present := subscription["max_nodes"]; present && value != nil {
-		var valid bool
-		maxNodes, valid = jsonInteger(value)
-		if !valid || maxNodes < 1 {
-			return nil, &subscriptionParseError{code: "invalid_limit", message: "An explicit subscription node quota must be a positive integer."}
-		}
+	return server.fetchSubscriptionURL(importParent, networkParent, subscription, value, false)
+}
+
+func (server *Server) fetchSubscriptionURL(importParent, networkParent context.Context, subscription map[string]any, value string, creating bool) (map[string]any, error) {
+	maxNodes, err := subscriptionNodeLimit(subscription)
+	if err != nil {
+		return nil, err
+	}
+	previous, validator, err := server.previousSubscriptionHTTPValidator(subscription, value)
+	if err != nil {
+		return nil, subscriptionCommitError{err: err}
+	}
+	if creating {
+		previous = nil
+		validator.etag = ""
 	}
 	maxBytes := boundedSubscriptionInteger(subscription["max_download_bytes"], defaultSubscriptionBytes, 1024, defaultSubscriptionBytes)
 	ctx, cancel := context.WithTimeout(networkParent, subscriptionDownloadTimeout(subscription))
@@ -320,11 +436,13 @@ func (server *Server) refreshSubscriptionWithContexts(importParent, networkParen
 		if err = ctx.Err(); err != nil {
 			break
 		}
+		exchange := subscriptionHTTPExchange{prior: validator}
+		requestContext := context.WithValue(ctx, subscriptionHTTPExchangeKey{}, &exchange)
 		if channel.Outbound == "direct-wan" {
-			body, headers, err = server.fetchSubscription(ctx, value, maxBytes)
+			body, headers, err = server.fetchSubscription(requestContext, value, maxBytes)
 		} else {
 			if err = server.selectUpdateExit(ctx, subscription, channel.Outbound); err == nil {
-				body, headers, err = server.fetchViaProxy(ctx, value, "http://127.0.0.1:19080", maxBytes)
+				body, headers, err = server.fetchViaProxy(requestContext, value, "http://127.0.0.1:19080", maxBytes)
 			}
 		}
 		if err == nil {
@@ -336,7 +454,11 @@ func (server *Server) refreshSubscriptionWithContexts(importParent, networkParen
 				importContext, cancelImport = context.WithTimeout(importParent, subscriptionCatalogImportTimeout)
 				defer cancelImport()
 			}
-			result, importErr := server.importSubscriptionCatalog(importContext, subscription, body, headers, maxNodes, channel)
+			channel.validator, channel.unchanged = exchange.accepted, exchange.unchanged
+			if exchange.unchanged {
+				return server.confirmUnchangedSubscription(importContext, subscription, previous, headers, channel)
+			}
+			result, importErr := server.importSubscriptionCatalog(importContext, subscription, body, headers, maxNodes, channel, creating)
 			if importErr == nil {
 				return result, nil
 			}
@@ -361,14 +483,68 @@ func (server *Server) refreshSubscriptionWithContexts(importParent, networkParen
 	return nil, err
 }
 
+func subscriptionNodeLimit(subscription map[string]any) (int, error) {
+	if value := subscription["max_nodes"]; value != nil {
+		if limit, ok := jsonInteger(value); ok && limit > 0 {
+			return limit, nil
+		}
+		return 0, &subscriptionParseError{code: "invalid_limit", message: "An explicit subscription node quota must be a positive integer."}
+	}
+	return 0, nil
+}
+
+const standaloneServerLinkMaxBytes = 64 << 10
+
+func standaloneServerURI(raw string) (string, error) {
+	link := strings.TrimSpace(raw)
+	if len(raw) > standaloneServerLinkMaxBytes || strings.ContainsAny(link, "\r\n") || subscriptionLinkScheme(link) == "" {
+		return "", proxySubscriptionLinkError()
+	}
+	return link, nil
+}
+
+func (server *Server) readSubscriptionUpload(response http.ResponseWriter, request *http.Request, subscription map[string]any) ([]byte, bool) {
+	maxBytes := int64(boundedSubscriptionInteger(subscription["max_download_bytes"], defaultSubscriptionBytes, 1024, defaultSubscriptionBytes))
+	if subscription["source_kind"] == "server" {
+		maxBytes = min(maxBytes, standaloneServerLinkMaxBytes)
+	}
+	if request.ContentLength > maxBytes {
+		server.writeErrorResponse(response, request, http.StatusRequestEntityTooLarge, "request_too_large", "Subscription file exceeds the configured size limit.")
+		return nil, false
+	}
+	body, err := io.ReadAll(http.MaxBytesReader(response, request.Body, maxBytes))
+	var sizeError *http.MaxBytesError
+	switch {
+	case errors.As(err, &sizeError):
+		server.writeErrorResponse(response, request, http.StatusRequestEntityTooLarge, "request_too_large", "Subscription file exceeds the configured size limit.")
+	case err != nil:
+		server.writeErrorResponse(response, request, http.StatusBadRequest, "invalid_body", "Could not read the subscription file.")
+	default:
+		return body, true
+	}
+	return nil, false
+}
+
 func (server *Server) subscriptionRefreshError(response http.ResponseWriter, request *http.Request, id, actor string, err error) {
-	code := "invalid_content"
+	code := subscriptionRefreshErrorCode(err)
+	details := map[string]any{"id": id, "error_code": code}
+	issue := map[string]any{"code": code}
+	addSubscriptionFailureDiagnostics(details, err)
+	addSubscriptionFailureDiagnostics(issue, err)
+	server.audit(request, actor, "subscriptions.refresh", "rejected", details)
+	requestID, _ := request.Context().Value(requestIDKey{}).(string)
+	server.writeJSON(response, http.StatusUnprocessableEntity, map[string]any{"error": map[string]any{
+		"code": "subscription_refresh_failed", "message": "Subscription download or validation failed. Prior nodes remain unchanged.",
+		"details": []map[string]any{issue}, "request_id": requestID,
+	}})
+}
+
+func subscriptionRefreshErrorCode(err error) string {
 	var parsed *subscriptionParseError
 	if errors.As(err, &parsed) {
-		code = parsed.code
+		return parsed.code
 	}
-	server.audit(request, actor, "subscriptions.refresh", "rejected", map[string]any{"id": id, "error_code": code})
-	server.writeErrorResponse(response, request, http.StatusUnprocessableEntity, "subscription_refresh_failed", "Subscription download or validation failed; prior nodes remain unchanged.")
+	return "invalid_content"
 }
 
 func (server *Server) commitSubscriptionNodes(subscription map[string]any, body []byte, headers http.Header, nodes []map[string]any, channel subscriptionRefreshChannel) (map[string]any, error) {
@@ -665,7 +841,10 @@ func (server *Server) subscriptionNodes(response http.ResponseWriter, request *h
 		server.internalStateError(response, request, err)
 		return
 	}
-	entry, _ := state[fmt.Sprint(subscription["id"])].(map[string]any)
+	entry, _ := state[subscriptionInventoryKey(state, subscription)].(map[string]any)
+	if !subscriptionInventoryMatchesSource(subscription, entry) {
+		entry = nil
+	}
 	if _, exists := entry["catalog_ref"]; exists {
 		server.subscriptionCatalogNodes(response, request, subscription, entry)
 		return
@@ -770,17 +949,23 @@ func subscriptionNodeMetadata(subscription map[string]any, values []any) []any {
 		}
 		node = withSubscriptionLocationOverride(cloneJSONObject(node), subscription)
 		protocol := subscriptionNodeProtocol(node)
-		providerKey := fmt.Sprint(node["location_key"])
-		identity := stringDefault(node["selection_identity"], providerKey)
-		result = append(result, map[string]any{
+		selectionKey, legacyKey, providerKey := subscriptionLocationKeys(subscriptionID, node)
+		metadata := map[string]any{
 			"id":                    scopedSubscriptionNodeID(subscriptionID, fmt.Sprint(node["id"])),
-			"location_key":          scopedSubscriptionLocation(subscriptionID, identity, protocol),
-			"legacy_location_key":   scopedSubscriptionLocation(subscriptionID, providerKey, protocol),
+			"location_key":          selectionKey,
+			"legacy_location_key":   legacyKey,
 			"provider_location_key": providerKey, "label": node["label"], "country": node["country"],
 			"city": node["city"], "city_source": stringDefault(node["city_source"], "unknown"),
 			"transport": subscriptionTransport(node), "protocol": protocol, "subscription_id": subscriptionID,
 			"subscription_display_name": stringDefault(subscription["display_name"], subscriptionID), "enabled": node["enabled"] != false,
-		})
+		}
+		if subscription["source_kind"] == "server" {
+			metadata["source_type"] = "standalone-server"
+		}
+		if groups := collectionArray(node["provider_groups"]); len(groups) != 0 {
+			metadata["provider_groups"] = groups
+		}
+		result = append(result, metadata)
 	}
 	return result
 }
@@ -793,7 +978,10 @@ func runtimeSubscriptionNodes(config, state map[string]any) []map[string]any {
 			continue
 		}
 		subscriptionID := subscriptionText(subscription["id"])
-		entry, _ := state[subscriptionID].(map[string]any)
+		entry, _ := state[subscriptionInventoryKey(state, subscription)].(map[string]any)
+		if !subscriptionInventoryMatchesSource(subscription, entry) {
+			continue
+		}
 		if reference, exists := entry["catalog_ref"]; exists {
 			result = append(result, subscriptionCatalogNode(subscription, reference))
 			continue
@@ -811,6 +999,9 @@ func runtimeSubscriptionNodes(config, state map[string]any) []map[string]any {
 			node["legacy_selection_key"] = scopedSubscriptionLocation(subscriptionID, providerKey, protocol)
 			node["selection_key"] = scopedSubscriptionLocation(subscriptionID, identity, protocol)
 			node["subscription_id"] = subscriptionID
+			if subscription["source_kind"] == "server" {
+				node["source_type"] = "standalone-server"
+			}
 			node["subscription_display_name"] = stringDefault(subscription["display_name"], subscriptionID)
 			result = append(result, node)
 		}
@@ -820,11 +1011,25 @@ func runtimeSubscriptionNodes(config, state map[string]any) []map[string]any {
 
 func withSubscriptionLocationOverride(node, subscription map[string]any) map[string]any {
 	overrides, _ := subscription["location_overrides"].(map[string]any)
-	baseKey := subscriptionText(node["location_key"])
-	scopedKey := scopedSubscriptionLocation(subscriptionText(subscription["id"]), baseKey, subscriptionText(node["protocol"]))
-	override, _ := overrides[scopedKey].(map[string]any)
-	if override == nil {
-		override, _ = overrides[baseKey].(map[string]any)
+	if len(overrides) == 0 {
+		return node
+	}
+	id := subscriptionText(subscription["id"])
+	selectionKey, legacyKey, providerKey := subscriptionLocationKeys(id, node)
+	// Older configurations may have used the outbound protocol ("vless")
+	// instead of the displayed one ("reality"), or an unscoped provider key.
+	var oldProtocolKey string
+	if providerKey != "" {
+		oldProtocolKey = scopedSubscriptionLocation(id, providerKey, subscriptionText(node["protocol"]))
+	}
+	var override map[string]any
+	for _, key := range []string{selectionKey, legacyKey, oldProtocolKey, providerKey} {
+		if key != "" {
+			override, _ = overrides[key].(map[string]any)
+			if override != nil {
+				break
+			}
+		}
 	}
 	if city := cleanSubscriptionLocation(subscriptionText(override["city"])); city != "" {
 		node["city"], node["city_source"] = city, "manual"
@@ -833,6 +1038,22 @@ func withSubscriptionLocationOverride(node, subscription map[string]any) map[str
 		node["country"] = country
 	}
 	return node
+}
+
+func subscriptionLocationKeys(subscriptionID string, node map[string]any) (current, legacy, provider string) {
+	protocol := subscriptionNodeProtocol(node)
+	provider = subscriptionText(node["location_key"])
+	if provider != "" {
+		legacy = scopedSubscriptionLocation(subscriptionID, provider, protocol)
+	}
+	if key := subscriptionText(node["server_selection_key"]); key != "" {
+		current = key
+	} else if identity := subscriptionText(node["selection_identity"]); identity != "" {
+		current = scopedSubscriptionLocation(subscriptionID, identity, protocol)
+	} else {
+		current = legacy
+	}
+	return current, legacy, provider
 }
 
 func subscriptionNodeProtocol(node map[string]any) string {

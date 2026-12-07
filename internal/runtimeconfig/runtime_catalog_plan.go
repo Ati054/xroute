@@ -135,13 +135,7 @@ func buildCatalogRuntimePlanWithBudget(config map[string]any, legacy []map[strin
 		if !needed && !owned {
 			return nil
 		}
-		protocol := textValue(node["display_protocol"])
-		if protocol == "" {
-			protocol = textValue(node["protocol"])
-			if reality := objectValue(objectValue(node["tls"])["reality"]); protocol == "vless" && len(reality) != 0 && reality["enabled"] != false {
-				protocol = "reality"
-			}
-		}
+		protocol := subscriptionNodeDisplayProtocol(node)
 		transport := textValue(node["transport_type"])
 		if transport == "" {
 			transport = textDefault(objectValue(node["transport"])["type"], "tcp")

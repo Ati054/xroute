@@ -257,7 +257,7 @@ func (service *service) serveUDPSource(laneID string, connection net.PacketConn,
 		admission := service.admitQuery(selected, query)
 		if admission.immediate {
 			if len(admission.answer) > 0 {
-				_, _ = connection.WriteTo(admission.answer, address)
+				_, _ = connection.WriteTo(udpClientAnswer(query, admission.answer), address)
 			}
 			continue
 		}
@@ -268,7 +268,7 @@ func (service *service) serveUDPSource(laneID string, connection net.PacketConn,
 			defer service.wait.Done()
 			response, resolveErr := service.resolveAdmitted(admission, selected, query)
 			if resolveErr == nil && len(response) > 0 {
-				_, _ = connection.WriteTo(response, address)
+				_, _ = connection.WriteTo(udpClientAnswer(query, response), address)
 			}
 		}(admission, query, address, selected)
 	}

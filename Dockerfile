@@ -25,6 +25,7 @@ COPY patches/xray-reverse-backpressure-selection.patch /tmp/xray-reverse-backpre
 COPY patches/xray-grpc-context-regression.patch /tmp/xray-grpc-context-regression.patch
 COPY patches/xray-feature-warning-once.patch /tmp/xray-feature-warning-once.patch
 COPY patches/xray-reality-warning-once.patch /tmp/xray-reality-warning-once.patch
+COPY patches/xray-warp-port-fallback.patch /tmp/xray-warp-port-fallback.patch
 RUN git init \
     && git remote add origin https://github.com/XTLS/Xray-core.git \
     && git fetch --depth=1 origin "${XRAY_COMMIT}" \
@@ -52,6 +53,9 @@ RUN git init \
     && git apply /tmp/xray-feature-warning-once.patch \
     && git apply --check /tmp/xray-reality-warning-once.patch \
     && git apply /tmp/xray-reality-warning-once.patch \
+    && git apply --check /tmp/xray-warp-port-fallback.patch \
+    && git apply /tmp/xray-warp-port-fallback.patch \
+    && go test ./proxy/masque -run '^TestConsumerWarpPortFallback' \
     && go test ./main \
     && go test ./infra/conf -run '^TestSBReality' \
     && go test ./common/errors -run '^TestSB' \
@@ -74,7 +78,7 @@ FROM --platform=$BUILDPLATFORM ${GO_IMAGE} AS xroute-build
 ARG TARGETARCH
 RUN case "${TARGETARCH}" in arm64|amd64) ;; *) exit 1 ;; esac
 ARG XRAY_COMMIT=676eaf66f8f05d4d558ee7a74b4736623d3feeb9
-ARG SB_GATEWAY_VERSION=1.7.8
+ARG SB_GATEWAY_VERSION=1.7.9
 ARG SB_GATEWAY_REVISION=uncommitted
 ARG SB_GATEWAY_GO_TAGS=xray_multicall
 WORKDIR /src
@@ -129,7 +133,7 @@ FROM --platform=$BUILDPLATFORM alpine:3.23 AS multicall-check
 ARG BUILDARCH
 ARG TARGETARCH
 ARG XRAY_VERSION=26.11.9
-ARG SB_GATEWAY_VERSION=1.7.8
+ARG SB_GATEWAY_VERSION=1.7.9
 RUN if [ "${BUILDARCH}" != "${TARGETARCH}" ]; then \
       case "${TARGETARCH}" in arm64) apk add --no-cache qemu-aarch64 ;; amd64) apk add --no-cache qemu-x86_64 ;; *) exit 1 ;; esac; \
     fi
@@ -175,7 +179,7 @@ RUN set -eux; \
 ARG XRAY_VERSION=26.11.9
 ARG XRAY_COMMIT=676eaf66f8f05d4d558ee7a74b4736623d3feeb9
 ARG XRAY_REALITY_COMMIT=4bb46b2afd8b4f1f082fbaccae34fd3c7a3f8973
-ARG SB_GATEWAY_VERSION=1.7.8
+ARG SB_GATEWAY_VERSION=1.7.9
 ARG SB_GATEWAY_SOURCE=local
 ARG SB_URLTEST_WARM_COMPARE=0
 ARG SB_URLTEST_PLANNING_MODE=fresh-paired

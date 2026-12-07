@@ -57,7 +57,37 @@ func decodeSubscriptionBase64(value string) ([]byte, error) {
 func parseSubscriptionVLESSLink(link string, index int) (map[string]any, error) {
 	node, uuid, err := parseProviderVLESSLink(link, "node")
 	if err != nil {
+		if errors.Is(err, errInvalidXraySubscriptionReality) {
+			return nil, err
+		}
 		return nil, &subscriptionParseError{code: "invalid_node", message: err.Error()}
+	}
+	parsed, _ := url.Parse(link)
+	query := parsed.Query()
+	encryption := firstNonEmpty(query.Get("encryption"), "none")
+	header := query.Get("headerType")
+	if header != "" && header != "none" && (header != "http" || firstNonEmpty(query.Get("type"), "tcp") != "tcp" || query.Has("request") || query.Has("response")) {
+		return nil, proxySubscriptionLinkError()
+	}
+	if ech := query.Get("ech"); ech != "" {
+		// The catalog accepts embedded ECH configs. Resolver references must
+		// not introduce provider-controlled DNS queries on the gateway.
+		if _, err := structuredSubscriptionECH(map[string]any{"enable": true, "config": ech}, nil); err != nil {
+			return nil, err
+		}
+	}
+	if query.Has("fm") || query.Has("extra") || encryption != "none" || query.Get("ech") != "" || header == "http" {
+		settings := map[string]any{"id": uuid, "encryption": encryption}
+		if flow := query.Get("flow"); flow != "" {
+			settings["flow"] = flow
+		}
+		native, err := nativeProxyLinkNode("vless", parsed.Host, parsed.Fragment, query, settings)
+		if err != nil {
+			return nil, err
+		}
+		native["country"], native["location_key"] = node["country"], node["location_key"]
+		setSubscriptionNodeID(native, index)
+		return native, nil
 	}
 	delete(node, "subscription_reserve_id")
 	delete(node, "subscription_id")
@@ -67,7 +97,7 @@ func parseSubscriptionVLESSLink(link string, index int) (map[string]any, error) 
 }
 
 func parseSubscriptionHysteria2Link(link string, index int) (map[string]any, error) {
-	parsed, err := url.Parse(link)
+	parsed, authorityPorts, err := parseHysteriaSubscriptionURL(link)
 	if err != nil || parsed.User == nil {
 		return nil, &subscriptionParseError{code: "invalid_node", message: "Subscription contains an invalid Hysteria 2 link."}
 	}
@@ -76,10 +106,6 @@ func parseSubscriptionHysteria2Link(link string, index int) (map[string]any, err
 		return nil, &subscriptionParseError{code: "invalid_node", message: "Hysteria 2 link has an invalid scheme."}
 	}
 	hostname := parsed.Hostname()
-	port, portErr := strconv.Atoi(parsed.Port())
-	if portErr != nil || port < 1 || port > 65535 || !validReserveHost(hostname) {
-		return nil, &subscriptionParseError{code: "invalid_node", message: "Hysteria 2 link is missing a valid server or port."}
-	}
 	password := parsed.User.Username()
 	if suffix, exists := parsed.User.Password(); exists {
 		password += ":" + suffix
@@ -90,6 +116,16 @@ func parseSubscriptionHysteria2Link(link string, index int) (map[string]any, err
 	query, err := url.ParseQuery(parsed.RawQuery)
 	if err != nil {
 		return nil, &subscriptionParseError{code: "invalid_node", message: "Hysteria 2 query is invalid."}
+	}
+	port, hop, err := subscriptionHysteriaHop(query, authorityPorts)
+	if err != nil {
+		return nil, err
+	}
+	if port == 0 {
+		port, _ = strconv.Atoi(firstNonEmpty(parsed.Port(), "443"))
+	}
+	if port < 1 || port > 65535 || !validReserveHost(hostname) {
+		return nil, &subscriptionParseError{code: "invalid_node", message: "Hysteria 2 link is missing a valid server or port."}
 	}
 	one := func(name, fallback string) string {
 		if values := query[name]; len(values) > 0 {
@@ -123,6 +159,9 @@ func parseSubscriptionHysteria2Link(link string, index int) (map[string]any, err
 		"_password": password, "tls": map[string]any{"enabled": true, "server_name": serverName},
 		"country": "", "city": label, "city_source": "label", "label": label,
 		"location_key": hex.EncodeToString(locationDigest[:])[:16],
+	}
+	if hop != nil {
+		node["udp_hop"] = hop
 	}
 	if pinnedPeerCert != "" {
 		node["tls"].(map[string]any)["pinned_peer_cert_sha256"] = pinnedPeerCert
@@ -202,6 +241,9 @@ func setSubscriptionNodeID(node map[string]any, _ int) {
 // Credential rotation updates that connection; display labels distinguish
 // multiple logical nodes sharing the same provider endpoint and transport.
 func stableSubscriptionIdentity(node map[string]any) string {
+	if identity := subscriptionText(node["provider_server_identity"]); safeRevision(identity) {
+		return identity[:24]
+	}
 	identity := cloneJSONObject(node)
 	for key := range identity {
 		if strings.HasPrefix(key, "_") || strings.HasSuffix(key, "_secret_ref") {
@@ -279,9 +321,7 @@ func deduplicateSubscriptionNodeIDs(nodes []map[string]any) {
 			// Different accounts on an otherwise identical endpoint are distinct.
 			// A digest distinguishes them without exposing credentials or depending
 			// on feed order. Rotation of ambiguous duplicate accounts is not guessed.
-			body, _ := canonicalJSON([]any{node["_uuid"], node["_password"], node["_obfs_password"]})
-			digest := sha256.Sum256(body)
-			node["credential_identity"] = hex.EncodeToString(digest[:])[:24]
+			node["credential_identity"] = subscriptionCredentialIdentity(node)
 			setSubscriptionNodeID(node, 0)
 		}
 	}
@@ -298,4 +338,14 @@ func deduplicateSubscriptionNodeIDs(nodes []map[string]any) {
 		node["id"] = candidate
 		used[candidate] = struct{}{}
 	}
+}
+
+func subscriptionCredentialIdentity(node map[string]any) string {
+	fields := []any{node["_uuid"], node["_password"], node["_obfs_password"]}
+	if user := subscriptionText(node["_native_user"]); user != "" {
+		fields = append(fields, user)
+	}
+	body, _ := canonicalJSON(fields)
+	digest := sha256.Sum256(body)
+	return hex.EncodeToString(digest[:])[:24]
 }

@@ -26,11 +26,13 @@ await new Promise((resolve, reject) => {server.once("error", reject); server.lis
 let browser;
 try {
   browser = await chromium.launch({headless: true, ...(process.env.SB_BROWSER_CHANNEL ? {channel: process.env.SB_BROWSER_CHANNEL} : {})});
-  console.log(JSON.stringify(await verifyFirstVisit(browser, `http://127.0.0.1:${server.address().port}`)));
-  const results = await verifyConsoleWorkflows(browser, `http://127.0.0.1:${server.address().port}`);
+  const baseURL = `http://127.0.0.1:${server.address().port}`;
+  const options = {screenshotDirectory: process.env.XROUTE_BROWSER_SCREENSHOTS};
+  console.log(JSON.stringify(await verifyFirstVisit(browser, baseURL)));
+  const results = await verifyConsoleWorkflows(browser, baseURL, options);
   console.log(JSON.stringify(results));
-  console.log(JSON.stringify(await verifyWizardRoundtrip(browser, `http://127.0.0.1:${server.address().port}`)));
-  console.log(JSON.stringify(await verifyPanelReview(browser, `http://127.0.0.1:${server.address().port}`)));
+  console.log(JSON.stringify(await verifyWizardRoundtrip(browser, baseURL)));
+  console.log(JSON.stringify(await verifyPanelReview(browser, baseURL, options)));
 } finally {
   await browser?.close();
   await new Promise(resolve => server.close(resolve));

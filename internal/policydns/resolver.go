@@ -644,6 +644,13 @@ func (upstream *dohUpstream) exchangeDoHOnce(ctx context.Context, query []byte, 
 	if !matchingQuestion(query, payload) {
 		return nil, errors.New("DoH response question mismatch")
 	}
+	// A shared HTTP cache may already have held this DNS answer (RFC 8484 §5.1).
+	if rawAge := response.Header.Get("Age"); rawAge != "" {
+		age, err := strconv.ParseUint(strings.TrimSpace(rawAge), 10, 32)
+		if age > 0 && (err == nil || errors.Is(err, strconv.ErrRange)) {
+			adjustResponseTTLs(payload, uint32(age), 0)
+		}
+	}
 	return payload, nil
 }
 
@@ -781,6 +788,10 @@ func matchingQuestion(query, response []byte) bool {
 	if binary.BigEndian.Uint16(query[4:6]) == 0 {
 		return true
 	}
+	return sameQuestionFields(query, response)
+}
+
+func sameQuestionFields(query, response []byte) bool {
 	queryName, queryType, queryClass, queryOK := questionIdentity(query)
 	responseName, responseType, responseClass, responseOK := questionIdentity(response)
 	return queryOK && responseOK && queryName == responseName && queryType == responseType && queryClass == responseClass
@@ -809,7 +820,7 @@ func parseQuestionName(message []byte) (string, int, bool) {
 	var name strings.Builder
 	name.Grow(64)
 	for offset := 12; ; {
-		if offset >= len(message) {
+		if offset >= len(message) || offset-12 >= 255 {
 			return "", 0, false
 		}
 		length := int(message[offset])
@@ -824,10 +835,18 @@ func parseQuestionName(message []byte) (string, int, bool) {
 			name.WriteByte('.')
 		}
 		for _, character := range message[offset : offset+length] {
-			if character >= 'A' && character <= 'Z' {
-				character += 'a' - 'A'
+			// Only wire label separators may match domain suffix boundaries.
+			switch character {
+			case '.':
+				name.WriteString(`\046`)
+			case '\\':
+				name.WriteString(`\092`)
+			default:
+				if character >= 'A' && character <= 'Z' {
+					character += 'a' - 'A'
+				}
+				name.WriteByte(character)
 			}
-			name.WriteByte(character)
 		}
 		offset += length
 	}
@@ -851,7 +870,7 @@ func dnsErrorReply(query []byte, code int) []byte {
 		RecursionDesired: flags&0x0100 != 0, RecursionAvailable: true,
 		CheckingDisabled: flags&0x0010 != 0, Rcode: code,
 	}}
-	// Only the question belongs in an error reply; do not parse client sections.
+	// Keep any complete question and build our own empty EDNS response option.
 	if binary.BigEndian.Uint16(query[4:6]) == 1 {
 		name, end, err := dns.UnpackDomainName(query, 12)
 		if err == nil && end+4 <= len(query) {
@@ -859,6 +878,11 @@ func dnsErrorReply(query []byte, code int) []byte {
 				Name: name, Qtype: binary.BigEndian.Uint16(query[end : end+2]),
 				Qclass: binary.BigEndian.Uint16(query[end+2 : end+4]),
 			}}
+		}
+	}
+	if code == dns.RcodeRefused || code == dns.RcodeServerFailure {
+		if opt, ok := requestEDNS(query); ok {
+			response.SetEdns0(dns.DefaultMsgSize, opt.TTL&0x8000 != 0)
 		}
 	}
 	wire, err := response.Pack()

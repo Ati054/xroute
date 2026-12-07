@@ -10,8 +10,8 @@ import (
 
 func TestProviderParsers(t *testing.T) {
 	for _, tc := range []struct{ provider, body string }{
-		{"cloudflare", "8.8.8.0/24\n"},
-		{"gcore", `{"addresses":["8.8.8.1/24","8.8.8.0/24"],"addresses_v6":["2606:4700::/32"]}`},
+		{"cloudflare", `{"success":true,"result":{"ipv4_cidrs":["8.8.8.0/24"],"ipv6_cidrs":["2606:4700::/32"]}}`},
+		{"gcore", `{"addresses":["8.8.8.1/24","172.31.0.0/16","8.8.8.0/24"],"addresses_v6":["2606:4700::/32"]}`},
 		{"edgecenter", `{"addresses":["8.8.8.0/24"]}`},
 		{"yandex", `{"prefixes":["8.8.8.0/24","2606:4700::/32"]}`},
 		{"timeweb", `{"status":"OK","data":[{"IPv4_subnet":"8.8.8.0/24"},{"IPv6_subnet":"2606:4700::/32"}]}`},
@@ -34,10 +34,23 @@ func TestRejectEntireUntrustedFeed(t *testing.T) {
 		`{"addresses":["8.8.8.0/24","broken"]}`, `{"addresses":["8.8.8.0/24"],"addresses_v6":["broken"]}`,
 		`{"addresses":["0.0.0.0/0"]}`, `{"addresses":["10.0.0.0/8"]}`, `{"addresses":["100.64.0.0/10"]}`,
 		`{"addresses":["192.0.0.0/8"]}`, `{"addresses":["127.0.0.1/32"]}`, `{"addresses":["198.18.0.0/15"]}`,
+		`{"addresses":["172.31.0.0/16"]}`, `{"addresses":["8.8.8.0/24","172.31.0.0/16","172.31.0.0/16"]}`,
+		`{"addresses":["8.8.8.0/24"],"addresses_v6":["172.31.0.0/16"]}`, `{"addresses":["8.8.8.0/24","172.31.0.0/24"]}`,
 		`{"addresses":["8.8.8.8"]}`, `{"addresses":["::ffff:8.8.8.8/128"]}`, strings.Repeat(" ", MaxBytes+1),
 	} {
 		if got, err := Parse(p, []byte(body)); err == nil || got != nil {
 			t.Fatalf("unsafe feed accepted: %s", body[:min(len(body), 100)])
+		}
+	}
+	for _, tc := range []struct{ provider, body string }{
+		{"edgecenter", `{"addresses":["8.8.8.0/24","172.31.0.0/16"]}`},
+		{"cloudflare", `{"success":false,"result":{"ipv4_cidrs":["8.8.8.0/24"]}}`},
+		{"cloudflare", `{"success":true,"result":{"ipv4_cidrs":["8.8.8.0/24","0.0.0.0/0"]}}`},
+		{"cloudflare", `{"success":true,"result":{"ipv4_cidrs":[],"ipv6_cidrs":["2606:4700::/32"]}}`},
+	} {
+		p, _ := Lookup(tc.provider)
+		if got, err := Parse(p, []byte(tc.body)); err == nil || got != nil {
+			t.Fatalf("unsafe %s feed accepted", tc.provider)
 		}
 	}
 	for _, body := range []string{`{"status":"Error","data":[{"IPv4_subnet":"8.8.8.0/24"}]}`, `{"status":"OK","data":[{"IPv4_subnet":"8.8.8.0/24"},{}]}`} {

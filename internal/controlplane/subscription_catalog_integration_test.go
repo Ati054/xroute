@@ -495,7 +495,7 @@ func TestSubscriptionCatalogIntegrationInvalidMetadataNeverCompletesPublicInvent
 			}
 			defer builder.Abort()
 			for index, node := range nodes {
-				record, err := subscriptionCatalogRecord(sub, node, nil)
+				record, err := subscriptionCatalogRecord(sub, node, nil, "")
 				if err != nil {
 					t.Fatal(err)
 				}

@@ -648,6 +648,22 @@ export function refreshSubscription<T = JsonObject>(id: string): Promise<T> {
   });
 }
 
+export function importSubscription<T = JsonObject>(item: JsonObject, file?: File): Promise<T> {
+  const body = new FormData();
+  body.set("item", JSON.stringify(item));
+  if (file) body.set("file", file);
+  return apiRequest<T>("/subscriptions/import", { method: "POST", body, timeoutMs: 180_000 });
+}
+
+export function uploadSubscriptionFile<T = JsonObject>(id: string, sourceId: string, file: File): Promise<T> {
+  return apiRequest<T>(`/subscriptions/${encodeURIComponent(id)}/refresh`, {
+    method: "PUT",
+    headers: { "Content-Type": "application/octet-stream", "X-XRoute-File-Source": sourceId },
+    body: file,
+    timeoutMs: 180_000,
+  });
+}
+
 export function getSubscriptionNodes<T = JsonObject>(id: string): Promise<T> {
   return apiRequest<T>(`/subscriptions/${encodeURIComponent(id)}/nodes`);
 }

@@ -6,9 +6,11 @@ import { formatLocalizedText, localizedText } from "../i18n-text";
 import { isLocale, localeFormat, SUPPORTED_LOCALES } from "../locales";
 import { operationLabel, operationOutcomeTone } from "../operation-labels";
 import { LTE_PINPOINT_DOMAINS, LTE_PINPOINT_DOMAINS_BY_PACK } from "../lte-pinpoint-domains";
+import { matchesFilterName, nameFilterErrors, normalizeFilterName, parseNodeNameFilter } from "../node-name-filter";
 import { nodeDisplayLabel, nodeLocationDetail, nodePresentation } from "../node-presentation";
-import { subscriptionFeedGroups } from "../subscription-feed";
-import { createContext, useCallback, useContext, useEffect, useRef, useState } from "react";
+import { importedSubscriptionGroups, subscriptionFeedGroups } from "../subscription-feed";
+import { subscriptionAuditDetail, subscriptionErrorReason, subscriptionSkipDetail } from "../subscription-diagnostics";
+import { createContext, type ReactNode, useCallback, useContext, useEffect, useId, useRef, useState } from "react";
 
 export type Screen =
   | "overview"
@@ -433,9 +435,7 @@ export function errorMessage(error: unknown, locale: Locale = currentUiLocale())
         ? "Идентификатор должен начинаться и заканчиваться строчной латинской буквой или цифрой; внутри допустимы точка, дефис и подчёркивание."
         : path.endsWith(".refresh_minutes")
           ? "Интервал проверки должен быть от 1 минуты до 7 суток."
-          : code === "invalid_scheme"
-            ? "URL подписки должен начинаться с https://."
-            : code === "secret_not_provisioned" || code === "subscription_url_not_provisioned"
+          : code === "secret_not_provisioned" || code === "subscription_url_not_provisioned"
               ? "Сохранённая ссылка недоступна. Введите URL ещё раз и сохраните подписку."
             : code === "tls_probe_hostname_invalid"
               ? "Введите доменное имя или IP-адрес без https:// и пути."
@@ -449,36 +449,14 @@ export function errorMessage(error: unknown, locale: Locale = currentUiLocale())
                       ? "Target отклонил TLS-рукопожатие с указанным SNI."
                   : code === "tls_probe_handshake_failed"
                     ? "TLS-рукопожатие не прошло. Проверьте порт, SNI, сертификат и доступность сервера."
-            : code === "dns_failed"
-              ? "Не удалось определить адрес сервера подписки. Проверьте URL и DNS."
-              : code === "unavailable"
-                ? "Сервер подписки не ответил. Проверьте URL и повторите попытку."
-                : code === "upstream_http_error"
-                  ? "Сервер подписки отклонил запрос. Проверьте, что ссылка активна."
-                  : code === "non_public_destination"
-                    ? "Ссылка ведёт на локальный или служебный адрес; разрешены только публичные HTTPS-адреса."
-                    : code === "too_large"
-                      ? "Подписка превышает безопасный размер."
-                    : code === "too_many_redirects"
-                        ? "Ссылка подписки содержит слишком много перенаправлений."
-                        : code === "unsupported_nodes"
-                          ? "Формат подписки распознан, но в ней нет поддерживаемых VLESS/REALITY или Hysteria 2 узлов."
-                          : code === "unsupported_transport"
-                            ? "В подписке найден вариант транспорта, который пока не поддерживается."
-                            : code === "invalid_node"
-                              ? "Один из узлов подписки содержит неполные или неверные параметры."
-                    : code === "too_many_nodes"
-                                ? "В подписке слишком много узлов для безопасной загрузки."
-                                : code === "unresolved_location_selection"
-                                  ? "Выбранное расположение исчезло из обновлённой подписки. Выберите доступную группу, страну, город или узел — рабочий маршрут пока не изменён."
-                                : code === "invalid_content"
-                                  ? "Формат подписки не распознан или один из узлов повреждён."
-                        : error.code === "subscription_refresh_failed"
-                          ? "Подписка загрузилась с ошибкой или содержит неподдерживаемые узлы. Проверьте ссылку."
-                          : error.code === "subscription_publication_disabled"
-                            ? "Публикация подписки отключена."
-                            : containerMemoryErrors.get(error.code) ?? recoveryErrors.get(error.code) ?? error.message;
-    return `${localizedText(translated, locale)}${request}`;
+            : code === "unresolved_location_selection"
+              ? "Выбранное расположение исчезло из обновлённой подписки. Выберите доступную группу, страну, город или узел — рабочий маршрут пока не изменён."
+            : error.code === "subscription_publication_disabled"
+              ? "Публикация подписки отключена."
+            : subscriptionErrorReason(code) ?? containerMemoryErrors.get(error.code) ?? recoveryErrors.get(error.code)
+              ?? (error.code === "subscription_refresh_failed" ? "Подписка загрузилась с ошибкой или содержит неподдерживаемые узлы. Проверьте ссылку." : error.message);
+    const skipped = error.code === "subscription_refresh_failed" ? subscriptionSkipDetail(issue, locale) : "";
+    return `${localizedText(translated, locale)}${skipped ? ` · ${skipped}` : ""}${request}`;
   }
   const message = error instanceof Error ? error.message : String(error);
   return localizedText(message, locale);
@@ -1144,7 +1122,7 @@ export function subscriptionRegionGroups(
   locale: Locale = "ru",
 ): SubscriptionRegionGroup[] {
   const byRegion = new Map<string, SubscriptionCountryGroup[]>();
-  for (const country of subscriptionLocationGroups(nodes, locale)) {
+  for (const country of subscriptionLocationGroups(nodes.filter((node) => node.source_type !== "standalone-server"), locale)) {
     const id = regionIdForCountry(country.code);
     byRegion.set(id, [...(byRegion.get(id) ?? []), country]);
   }
@@ -1268,13 +1246,14 @@ export function selectorDescription(
   reverseVlessExits: JsonObject[] = [],
   locale: Locale = "ru",
   nodeGroups: JsonObject[] = [],
+  standaloneNodes: JsonObject[] = [],
 ): { title: string; detail: string } {
   if (token.startsWith("group:")) {
     const group = nodeGroups.find((item) => asText(item.id, "") === token.slice(6));
     return {
-      title: group ? asText(group.name, token) : localizedText("Недоступная группа", locale),
+      title: group ? nodeFilterTitle(group, locale) : localizedText("Недоступная группа", locale),
       detail: group
-        ? localizedText("Правило отбора обновляет состав при загрузке подписки", locale)
+        ? localizedText(group.provider_group_id ? "Группа из подписки" : "Правило отбора обновляет состав при загрузке подписки", locale)
         : localizedText("Правило группы удалено", locale),
     };
   }
@@ -1340,6 +1319,13 @@ export function selectorDescription(
   }
   if (token.startsWith("location:")) {
     const key = token.slice("location:".length);
+    const server = standaloneNodes.find((node) => node.location_key === key || node.legacy_location_key === key);
+    if (server) {
+      return {
+        title: asText(server.subscription_display_name, asText(server.label, key)),
+        detail: asText(server.protocol, ""),
+      };
+    }
     for (const region of regions) {
       for (const country of region.countries) {
         const city = country.cities.find((item) => item.locationKeys.includes(key));
@@ -1366,7 +1352,21 @@ export function selectorDescription(
   return { title: token, detail: localizedText("Неизвестный тип выбора", locale) };
 }
 
+function nodeMatchesProtocolFilter(protocols: string[], node: JsonObject): boolean {
+  const protocol = asText(node.protocol, "").toLowerCase();
+  return !protocols.length || protocols.includes(protocol) || (protocol === "reality" && protocols.includes("vless"));
+}
+
 function nodeMatchesUserGroup(group: JsonObject, node: JsonObject): boolean {
+  if (node.enabled === false || node.source_type === "standalone-server") return false;
+  const providerGroup = asText(group.provider_group_id, "");
+  if (providerGroup) {
+    const mode = asText(group.provider_mode, "");
+    const member = asText(group.provider_member, "");
+    return node.enabled !== false && asObjectList(node.provider_groups).some((item) => item.id === providerGroup && item.mode === mode) &&
+      (mode === "urltest" && !member || mode === "selector" && Boolean(member) && member === node.location_key);
+  }
+  if (usesNameFilter(group)) return filteredNodeMatcher(group)(node);
   const subscriptions = asStringList(group.subscription_ids);
   const countries = asStringList(group.countries);
   const protocols = asStringList(group.protocols);
@@ -1378,9 +1378,38 @@ function nodeMatchesUserGroup(group: JsonObject, node: JsonObject): boolean {
   const subscriptionID = asText(node.subscription_id, "");
   return (!subscriptions.length || (subscriptions.includes("*") ? Boolean(subscriptionID) : subscriptions.includes(subscriptionID))) &&
     (!countries.length || countries.includes(asText(node.country, "").toUpperCase())) &&
-    (!protocols.length || protocols.includes(asText(node.protocol, "").toLowerCase())) &&
+    nodeMatchesProtocolFilter(protocols, node) &&
     nameTokens.every((token) => label.includes(token)) &&
     !excludedWords.some((word) => labelWords.has(word));
+}
+
+function usesNameFilter(group: JsonObject): boolean {
+  return "name_include" in group || "name_exclude" in group;
+}
+
+function nodeFilterTitle(group: JsonObject, locale: Locale): string {
+  return usesNameFilter(group) && group.name === "Фильтр"
+    ? localizedText("Фильтр", locale)
+    : asText(group.name, asText(group.id, ""));
+}
+
+function filteredNodeMatcher(group: JsonObject) {
+  const include = parseNodeNameFilter(asText(group.name_include, ""));
+  const exclude = parseNodeNameFilter(asText(group.name_exclude, ""));
+  const subscriptions = asStringList(group.subscription_ids);
+  const countries = asStringList(group.countries);
+  const protocols = asStringList(group.protocols);
+  const usable = !include.error && !exclude.error &&
+    Boolean(include.terms.length || exclude.terms.length || subscriptions.length || countries.length || protocols.length);
+  return (node: JsonObject) => {
+    const source = asText(node.subscription_id, "");
+    if (!usable || !source || node.enabled === false || node.source_type === "standalone-server") return false;
+    if (subscriptions.length && !subscriptions.includes("*") && !subscriptions.includes(source)) return false;
+    if (countries.length && !countries.includes(asText(node.country, "").toUpperCase())) return false;
+    if (!nodeMatchesProtocolFilter(protocols, node)) return false;
+    const label = normalizeFilterName(asText(node.label, ""));
+    return matchesFilterName(label, include.terms, true) && !matchesFilterName(label, exclude.terms, false);
+  };
 }
 
 function selectorNodeIds(
@@ -1405,14 +1434,16 @@ function selectorNodeIds(
   const userGroup = token.startsWith("group:")
     ? nodeGroups.find((item) => asText(item.id, "") === token.slice(6))
     : undefined;
+  const matchFilter = userGroup && usesNameFilter(userGroup) ? filteredNodeMatcher(userGroup) : undefined;
   const cityToken = decodeCitySelectionToken(token);
   return nodes.flatMap((node) => {
     const id = asText(node.id, asText(node.location_key, ""));
     if (!id) return [];
+    if (node.source_type === "standalone-server" && !token.startsWith("location:")) return [];
     const country = asText(node.country, "ZZ").toUpperCase();
     const city = asText(node.city, asText(node.label, ""));
     const matches = userGroup
-      ? nodeMatchesUserGroup(userGroup, node)
+      ? matchFilter ? matchFilter(node) : nodeMatchesUserGroup(userGroup, node)
       : token.startsWith("region:")
       ? regionIdForCountry(country) === token.slice("region:".length)
       : token.startsWith("country:")
@@ -1474,7 +1505,10 @@ function MixedCheckbox({
 
 export function SubscriptionLocationPicker({
   nodes,
+  loadingNodes,
+  subscriptions,
   nodeGroups,
+  standaloneSubscriptionIds,
   wireguardExits,
   reverseVlessExits,
   mode,
@@ -1491,12 +1525,16 @@ export function SubscriptionLocationPicker({
   onLocationsChange,
   onWireguardExitsChange,
   onSelectionOrderChange,
+  onNodeGroupsChange,
   onCandidateServiceIdsChange,
   onCandidateServiceAccessChange,
   onCustomPackAdded,
 }: {
   nodes: JsonObject[];
+  loadingNodes: boolean;
+  subscriptions: JsonObject[];
   nodeGroups: JsonObject[];
+  standaloneSubscriptionIds: string[];
   wireguardExits: JsonObject[];
   reverseVlessExits: JsonObject[];
   mode: PolicySelectionMode;
@@ -1513,20 +1551,59 @@ export function SubscriptionLocationPicker({
   onLocationsChange: (values: string[]) => void;
   onWireguardExitsChange: (values: string[]) => void;
   onSelectionOrderChange: (values: string[]) => void;
+  onNodeGroupsChange: (groups: JsonObject[]) => void;
   onCandidateServiceIdsChange: (values: string[]) => void;
   onCandidateServiceAccessChange: (value: Record<string, string[]>) => void;
   onCustomPackAdded: (pack: JsonObject) => void;
 }) {
   const { locale, tr } = useLanguage();
-  const regions = subscriptionRegionGroups(nodes, locale);
+  const standalone = new Set(standaloneSubscriptionIds);
+  const standaloneNodes = nodes.filter((node) => standalone.has(asText(node.subscription_id, "")) && node.enabled !== false && asText(node.location_key, ""));
+  const providerNodes = nodes.filter((node) => !standalone.has(asText(node.subscription_id, "")));
+  const importedGroups = importedSubscriptionGroups(providerNodes);
+  const savedImportedGroups = nodeGroups.filter((group) => group.provider_group_id);
+  const newImportedGroups = importedGroups.filter((group) => !savedImportedGroups.some((saved) => saved.provider_group_id === group.id));
+  const customGroups = nodeGroups.filter((group) => !group.provider_group_id);
+  const regions = subscriptionRegionGroups(providerNodes, locale);
   const countries = regions.flatMap((region) => region.countries);
   const [expandedRegions, setExpandedRegions] = useState<string[] | null>(null);
   const [expandedCountries, setExpandedCountries] = useState<string[]>([]);
   const [serviceEditorToken, setServiceEditorToken] = useState("");
-  const [nodeView, setNodeView] = useState<"geography" | "subscription">("geography");
-  const subscriptionFeeds = subscriptionFeedGroups(nodes);
+  const [nodeView, setNodeView] = useState<"geography" | "subscription" | "filter">("geography");
+  const subscriptionFeeds = subscriptionFeedGroups(providerNodes);
   const visibleExpandedRegions =
     expandedRegions ?? (regions[0] ? [regions[0].id] : []);
+
+  function renderExitSection(id: string, title: string, selected: number, total: number, children: ReactNode) {
+    const expanded = visibleExpandedRegions.includes(id);
+    return (
+      <div className="subscription-region policy-extra-exit-group" role="group" aria-label={title}>
+        <div className="subscription-region-row">
+          <button
+            className="subscription-tree-toggle policy-extra-exit-toggle"
+            type="button"
+            aria-label={`${tr(expanded ? "Свернуть" : "Раскрыть")} ${title}`}
+            aria-expanded={expanded}
+            onClick={() => setExpandedRegions((current) => {
+              const values = current ?? visibleExpandedRegions;
+              return values.includes(id) ? values.filter((value) => value !== id) : [...values, id];
+            })}
+          >
+            <span aria-hidden="true">›</span>
+            <span className="policy-extra-exit-heading">
+              <strong>{title}</strong>
+              <small>{selected} {tr("из")} {total}</small>
+            </span>
+          </button>
+        </div>
+        {expanded ? (
+          <div className={`subscription-region-countries policy-extra-exit-list${id === "extra-imported" ? " policy-imported-group-list" : ""}`}>
+            {children}
+          </div>
+        ) : null}
+      </div>
+    );
+  }
 
   function tokenSelected(
     token: string,
@@ -1671,12 +1748,19 @@ export function SubscriptionLocationPicker({
   }
 
   function commitSelectionOrder(nextOrder: string[]) {
+    const released = new Set(nodeGroups.flatMap((group) => {
+      const token = `group:${asText(group.id, "")}`;
+      return group.provider_group_id && selectionOrder.includes(token) && !nextOrder.includes(token) ? [token] : [];
+    }));
+    if (released.size) {
+      onNodeGroupsChange(nodeGroups.filter((group) => !released.has(`group:${asText(group.id, "")}`)));
+    }
     const missingTokens = nextOrder.filter((token) =>
       !Object.prototype.hasOwnProperty.call(candidateServiceAccess, token),
     );
-    if (missingTokens.length) {
+    if (missingTokens.length || released.size) {
       onCandidateServiceAccessChange({
-        ...candidateServiceAccess,
+        ...Object.fromEntries(Object.entries(candidateServiceAccess).filter(([token]) => !released.has(token))),
         ...Object.fromEntries(
           missingTokens.map((token) => [token, [...candidateServiceIds]]),
         ),
@@ -1948,7 +2032,7 @@ export function SubscriptionLocationPicker({
         </div>
         <ol>
           {activePriorityItems.map((token, index) => {
-            const description = selectorDescription(token, regions, wireguardExits, reverseVlessExits, locale, nodeGroups);
+            const description = selectorDescription(token, regions, wireguardExits, reverseVlessExits, locale, nodeGroups, standaloneNodes);
             return (
               <li key={token}>
                 <button
@@ -1977,7 +2061,7 @@ export function SubscriptionLocationPicker({
                     }}
                   >
                     {selectionOrder.map((option) => {
-                      const optionDescription = selectorDescription(option, regions, wireguardExits, reverseVlessExits, locale, nodeGroups);
+                      const optionDescription = selectorDescription(option, regions, wireguardExits, reverseVlessExits, locale, nodeGroups, standaloneNodes);
                       return <option key={option} value={option}>{optionDescription.title}{optionDescription.detail ? ` — ${optionDescription.detail}` : ""}</option>;
                     })}
                   </select>
@@ -2071,7 +2155,7 @@ export function SubscriptionLocationPicker({
     );
   }
 
-  if (!regions.length && !wireguardExits.length && !reverseVlessExits.length) {
+  if (!regions.length && !subscriptions.length && !standaloneNodes.length && !nodeGroups.length && !wireguardExits.length && !reverseVlessExits.length) {
     return (
       <div className="subscription-discovery-empty">
          {tr("В подключённых подписках пока нет загруженных поддерживаемых узлов.")} </div>
@@ -2080,129 +2164,133 @@ export function SubscriptionLocationPicker({
 
   return (
     <div className="subscription-picker-stack">
-      <div className="subscription-location-heading">
+      {standaloneNodes.length > 0 && <fieldset className="subscription-source-choices">
+        <legend>{tr("Отдельные серверы")}</legend>
+        <div className="subscription-source-choice-grid">
+          {standaloneNodes.map((node) => {
+            const key = asText(node.location_key, "");
+            const checked = selectedLocations.includes(key);
+            return <label className="subscription-user-group" key={asText(node.id, key)}>
+              <input type="checkbox" checked={checked} onChange={() => commitSelection(
+                selectedCountries,
+                checked ? selectedLocations.filter((value) => value !== key) : [...selectedLocations, key],
+                checked ? [] : [`location:${key}`],
+              )} />
+              <span><strong>{asText(node.subscription_display_name, asText(node.label, key))}</strong><small>{asText(node.protocol, asText(node.transport, ""))}</small></span>
+            </label>;
+          })}
+        </div>
+      </fieldset>}
+      {(providerNodes.length > 0 || subscriptions.length > 0 || customGroups.length > 0) && <div className="subscription-location-heading">
         <div>
-          <strong>{nodeView === "geography" ? tr("Группы, страны и города подписки") : tr("Узлы как в подписке")}</strong>
+          <strong>{nodeView === "filter" ? tr("Фильтр узлов") : nodeView === "geography" ? tr("Страны и города подписки") : tr("Узлы как в подписке")}</strong>
           <small>{nodeView === "geography"
             ? tr("Страны показаны полностью и по алфавиту. Названия городов, эмодзи и протоколы сохранены как в подписке.")
-            : tr("Узлы показаны в порядке подписки. Переключение вида не меняет выбор и приоритеты.")}</small>
+            : nodeView === "subscription"
+              ? tr("Узлы показаны в порядке подписки. Переключение вида не меняет выбор и приоритеты.")
+              : tr("Состав фильтра обновляется вместе с подпиской.")}</small>
         </div>
         <div className="subscription-view-switch" role="group" aria-label={tr("Вид списка узлов")}>
           <button type="button" aria-pressed={nodeView === "geography"} onClick={() => setNodeView("geography")}>{tr("По странам")}</button>
           <button type="button" aria-pressed={nodeView === "subscription"} onClick={() => setNodeView("subscription")}>{tr("Как в подписке")}</button>
+          <button type="button" aria-pressed={nodeView === "filter"} onClick={() => setNodeView("filter")}>{tr("Фильтр")}</button>
         </div>
-      </div>
-      {nodeGroups.length ? (
-        <div className="subscription-user-groups" aria-label={tr("Пользовательские группы узлов")}>
-          {nodeGroups.map((group) => {
-            const id = asText(group.id, "");
+      </div>}
+      {(subscriptions.length > 0 || customGroups.length > 0) && (
+        <div hidden={nodeView !== "filter"}>
+          {(customGroups.length ? customGroups : nodeGroups.length < 32 ? [null] : []).map((group) => {
+            const id = group ? asText(group.id, "") : entityIdFromName("node-filter", new Set(nodeGroups.map((item) => asText(item.id, ""))), "group");
             const token = `group:${id}`;
-            const members = nodes.filter((node) => nodeMatchesUserGroup(group, node));
+            return <SubscriptionNodeFilterEditor
+              key={id}
+              group={group}
+              visible={nodeView === "filter"}
+              nodes={providerNodes}
+              loading={loadingNodes}
+              subscriptions={subscriptions}
+              onEdit={(filter, valid) => {
+                if (!valid) return;
+                if (filter) {
+                  onNodeGroupsChange(group ? nodeGroups.map((item) => item === group ? filter : item) : [...nodeGroups, filter]);
+                  if (!selectionOrder.includes(token)) commitSelectionOrder([...selectionOrder, token]);
+                } else if (group) {
+                  onNodeGroupsChange(nodeGroups.filter((item) => item !== group));
+                  commitSelectionOrder(selectionOrder.filter((item) => item !== token));
+                  onCandidateServiceAccessChange(Object.fromEntries(Object.entries(candidateServiceAccess).filter(([item]) => item !== token)));
+                }
+              }}
+              id={id}
+            />;
+          })}
+          {!customGroups.length && nodeGroups.length >= 32 ? <p>{tr("Достигнут предел числа групп и фильтров.")}</p> : null}
+        </div>
+      )}
+      <div className="subscription-location-tree">
+        {savedImportedGroups.length + newImportedGroups.length > 0 && renderExitSection(
+          "extra-imported", tr("Группы из подписок"),
+          savedImportedGroups.filter((group) => selectionOrder.includes(`group:${asText(group.id, "")}`)).length,
+          savedImportedGroups.length + newImportedGroups.length,
+          <>
+            {savedImportedGroups.map((group) => {
+              const id = asText(group.id, "");
+              const token = `group:${id}`;
+              const imported = importedGroups.find((item) => item.id === group.provider_group_id && item.mode === group.provider_mode);
+              const member = imported?.members.find((item) => item.key === group.provider_member);
+              const available = Boolean(imported && (imported.mode === "urltest" || member));
+              const checked = selectionOrder.includes(token);
+              const sourceId = asText(group.provider_group_id, "");
+              const multipleBindings = savedImportedGroups.some((other) => other !== group && other.provider_group_id === sourceId);
+              return <label className="subscription-city-row" key={multipleBindings ? id : sourceId}>
+                <input type="checkbox" checked={checked} disabled={!available && !checked} onChange={() => commitSelectionOrder(
+                  checked ? selectionOrder.filter((item) => item !== token) : [...selectionOrder, token],
+                )} />
+                <span><strong>{asText(group.name, id)}</strong><small>{!available ? tr("Недоступная группа") : imported?.mode === "urltest" ? `${imported.subscription} · URLTest` : `${imported?.subscription} · ${member?.label}`}</small></span>
+              </label>;
+            })}
+            {newImportedGroups.map((group) => <label className="subscription-city-row" key={group.id}>
+              <input type="checkbox" checked={false} disabled={nodeGroups.length >= 32} onChange={() => {
+                const id = entityIdFromName(group.name, new Set(nodeGroups.map((item) => asText(item.id, ""))), "group");
+                const member = group.members.find((item) => item.key === group.preferred) ?? group.members[0];
+                onNodeGroupsChange([...nodeGroups, {
+                  id, name: group.name, provider_group_id: group.id, provider_mode: group.mode,
+                  ...(group.mode === "selector" ? { provider_member: member.key } : {}),
+                }]);
+                commitSelectionOrder([...selectionOrder, `group:${id}`]);
+              }} />
+              <span><strong>{group.name}</strong><small>{[group.subscription, group.mode === "urltest" ? "URLTest" : "Selector"].filter(Boolean).join(" · ")}</small></span>
+            </label>)}
+          </>,
+        )}
+        {reverseVlessExits.length > 0 && renderExitSection(
+          "extra-reverse", "Reverse VLESS", selectedReverseVlessExits.length, reverseVlessExits.length,
+          reverseVlessExits.map((exit) => {
+            const id = asText(exit.id, "");
             return (
-              <label key={id} className="subscription-user-group">
-                <input
-                  type="checkbox"
-                  checked={selectionOrder.includes(token)}
-                  onChange={() => commitSelectionOrder(selectionOrder.includes(token)
-                    ? selectionOrder.filter((item) => item !== token)
-                    : [...selectionOrder, token])}
-                />
-                <span><strong>{asText(group.name, id)}</strong><small>{members.length} {tr("узл. сейчас")}</small></span>
+              <label className="subscription-city-row" key={id}>
+                <input type="checkbox" checked={selectedReverseVlessExits.includes(id)} onChange={() => toggleReverseVlessExit(exit)} />
+                <span>
+                  <strong>{asText(exit.display_name, id)}</strong>
+                  <small>{asStringList(exit.transport_ids).length || 1} {tr("подключ.")}</small>
+                </span>
               </label>
             );
-          })}
-        </div>
-      ) : null}
-      <div className="subscription-location-tree">
-        {reverseVlessExits.length ? (
-          <div className="subscription-region policy-extra-exit-group">
-            <div className="subscription-region-row">
-              <button
-                className="subscription-tree-toggle"
-                type="button"
-                aria-label={`${visibleExpandedRegions.includes("extra-reverse") ? tr("Свернуть") : tr("Раскрыть")} Reverse VLESS`}
-                aria-expanded={visibleExpandedRegions.includes("extra-reverse")}
-                onClick={() => setExpandedRegions((current) => {
-                  const values = current ?? visibleExpandedRegions;
-                  return values.includes("extra-reverse")
-                    ? values.filter((value) => value !== "extra-reverse")
-                    : [...values, "extra-reverse"];
-                })}
-              >
-                <span aria-hidden="true">›</span>
-              </button>
-              <div className="policy-extra-exit-heading">
-                <strong>Reverse VLESS</strong>
-                <small>{selectedReverseVlessExits.length}  {tr("из")} {reverseVlessExits.length}</small>
-              </div>
-            </div>
-            {visibleExpandedRegions.includes("extra-reverse") ? (
-              <div className="subscription-region-countries policy-extra-exit-list">
-                {reverseVlessExits.map((exit) => {
-                  const id = asText(exit.id, "");
-                  return (
-                    <label className="subscription-city-row" key={id}>
-                      <input
-                        type="checkbox"
-                        checked={selectedReverseVlessExits.includes(id)}
-                        onChange={() => toggleReverseVlessExit(exit)}
-                      />
-                      <span>
-                        <strong>{asText(exit.display_name, id)}</strong>
-                        <small>{asStringList(exit.transport_ids).length || 1}  {tr("подключ.")}</small>
-                      </span>
-                    </label>
-                  );
-                })}
-              </div>
-            ) : null}
-          </div>
-        ) : null}
-        {wireguardExits.length ? (
-          <div className="subscription-region policy-extra-exit-group">
-            <div className="subscription-region-row">
-              <button
-                className="subscription-tree-toggle"
-                type="button"
-                aria-label={`${visibleExpandedRegions.includes("extra-wireguard") ? tr("Свернуть") : tr("Раскрыть")} WireGuard`}
-                aria-expanded={visibleExpandedRegions.includes("extra-wireguard")}
-                onClick={() => setExpandedRegions((current) => {
-                  const values = current ?? visibleExpandedRegions;
-                  return values.includes("extra-wireguard")
-                    ? values.filter((value) => value !== "extra-wireguard")
-                    : [...values, "extra-wireguard"];
-                })}
-              >
-                <span aria-hidden="true">›</span>
-              </button>
-              <div className="policy-extra-exit-heading">
-                <strong>WireGuard</strong>
-                <small>{selectedWireguardExits.length}  {tr("из")} {wireguardExits.length}</small>
-              </div>
-            </div>
-            {visibleExpandedRegions.includes("extra-wireguard") ? (
-              <div className="subscription-region-countries policy-extra-exit-list">
-                {wireguardExits.map((exit) => {
-                  const id = asText(exit.id, "");
-                  const interfaceName = asText(exit.interface, id);
-                  return (
-                    <label className="subscription-city-row" key={id}>
-                      <input
-                        type="checkbox"
-                        checked={selectedWireguardExits.includes(id)}
-                        onChange={() => toggleWireguardExit(exit)}
-                      />
-                      <span>
-                        <strong>WG · {interfaceName}</strong>
-                        <small>{exit.ready === false ? tr("Недоступен") : tr("Готов")}</small>
-                      </span>
-                    </label>
-                  );
-                })}
-              </div>
-            ) : null}
-          </div>
-        ) : null}
+          }),
+        )}
+        {wireguardExits.length > 0 && renderExitSection(
+          "extra-wireguard", "WireGuard", selectedWireguardExits.length, wireguardExits.length,
+          wireguardExits.map((exit) => {
+            const id = asText(exit.id, "");
+            return (
+              <label className="subscription-city-row" key={id}>
+                <input type="checkbox" checked={selectedWireguardExits.includes(id)} onChange={() => toggleWireguardExit(exit)} />
+                <span>
+                  <strong>WG · {asText(exit.interface, id)}</strong>
+                  <small>{exit.ready === false ? tr("Недоступен") : tr("Готов")}</small>
+                </span>
+              </label>
+            );
+          }),
+        )}
         {nodeView === "subscription" ? subscriptionFeeds.map((feed) => (
           <section className="subscription-feed" key={feed.id} aria-label={feed.name}>
             <div className="subscription-feed-heading">
@@ -2233,7 +2321,7 @@ export function SubscriptionLocationPicker({
               })}
             </div>
           </section>
-        )) : regions.map((region) => {
+        )) : nodeView === "geography" && regions.map((region) => {
         const expanded = visibleExpandedRegions.includes(region.id);
         const checked = region.countries.every(
           (country) => countryState(country).checked,
@@ -2989,7 +3077,9 @@ export function activityTitle(action: unknown, outcome: unknown, locale: Locale 
   if (actionName === "draft.reset") return localizedText("Черновик сброшен", locale);
   if (actionName === "draft.save") return localizedText("Черновик сохранён", locale);
   if (actionName === "cdn-feeds.refresh") return localizedText("Обновление IP-списков CDN", locale);
-  if (actionName === "subscriptions.refresh") return localizedText("Подписки обновлены", locale);
+  if (actionName === "subscriptions.refresh") {
+    return localizedText(result === "ok" ? "Подписки обновлены" : "Обновление подписок", locale);
+  }
   if (actionName === "routeros.import") return localizedText("Состояние RouterOS импортировано", locale);
   if (actionName === "recovery.mirror_reconciled") {
     return localizedText("Зеркало резервов синхронизировано", locale);
@@ -3031,6 +3121,8 @@ export function activityMetadata(event: JsonObject, locale: Locale = "ru"): stri
   if (revision) parts.push(formatLocalizedText("ревизия {value1}", locale, { value1: revision }));
   const entityId = asText(details.id, "");
   if (entityId) parts.push(formatLocalizedText("объект: {value1}", locale, { value1: entityId }));
+  const subscription = subscriptionAuditDetail(event, locale);
+  if (subscription) parts.push(subscription);
   return parts.join(" · ") || localizedText("Системное событие", locale);
 }
 
@@ -3692,72 +3784,151 @@ export const ROUTING_MONITOR_DEFAULTS = {
   probe_batch_size: 10,
 } as const;
 
-export function SubscriptionNodeGroupEditor({
-  groups, originalGroups, nodes, subscriptions, onChange,
+const NODE_FILTER_PAGE_SIZE = 50;
+
+function SubscriptionNodeFilterEditor({
+  id, group, visible, loading, nodes, subscriptions, onEdit,
 }: {
-  groups: JsonObject[];
-  originalGroups: JsonObject[];
+  id: string;
+  group: JsonObject | null;
+  visible: boolean;
+  loading: boolean;
   nodes: JsonObject[];
   subscriptions: JsonObject[];
-  onChange: (groups: JsonObject[]) => void;
+  onEdit: (group: JsonObject | null, valid: boolean) => void;
 }) {
-  const { tr } = useLanguage();
-  const [newName, setNewName] = useState("");
-  const [newSubscription, setNewSubscription] = useState("");
-  function update(id: string, field: string, value: unknown) {
-    onChange(groups.map((group) => asText(group.id, "") === id ? { ...group, [field]: value } : group));
+  const { locale, tr } = useLanguage();
+  const legacy = Boolean(group && !usesNameFilter(group));
+  const includeField = legacy ? "name_contains" : "name_include";
+  const excludeField = legacy ? "name_excludes" : "name_exclude";
+  const [fields, setFields] = useState(() => ({
+    include: asText(group?.[includeField], ""),
+    exclude: asText(group?.[excludeField], ""),
+    sources: asStringList(group?.subscription_ids),
+    countriesText: asStringList(group?.countries).join(", "),
+    protocolsText: asStringList(group?.protocols).join(", "),
+  }));
+  const [previewQuery, setPreviewQuery] = useState("");
+  const [previewLimit, setPreviewLimit] = useState(NODE_FILTER_PAGE_SIZE);
+  const [scopeInitiallyOpen] = useState(() => Boolean(fields.sources.length || fields.countriesText || fields.protocolsText));
+  const previewLabel = useId();
+  const {include, exclude, sources, countriesText, protocolsText} = fields;
+
+  function filterDraft(values: typeof fields) {
+    const countries = values.countriesText.toUpperCase().split(/[\s,]+/u).filter(Boolean);
+    const protocols = values.protocolsText.toLowerCase().split(/[\s,]+/u).filter(Boolean);
+    const invalidCountry = countries.some((country) => !/^[A-Z]{2}$/u.test(country));
+    const includeTerms = parseNodeNameFilter(values.include);
+    const excludeTerms = parseNodeNameFilter(values.exclude);
+    const includeError = !legacy && includeTerms.error ? nameFilterErrors[includeTerms.error] : "";
+    const hasNameFilter = legacy
+      ? values.include.split(",").some((part) => part.trim())
+      : includeTerms.terms.length + excludeTerms.terms.length > 0;
+    const configured = Boolean(hasNameFilter || countries.length || protocols.length || values.sources.length);
+    let excludeError = !legacy && excludeTerms.error ? nameFilterErrors[excludeTerms.error] : "";
+    if (legacy && values.exclude.split(",").some((word) => word.trim() && !/^[\p{L}\p{Nd}]+$/u.test(word.trim()))) {
+      excludeError = "Введите отдельные слова через запятую, без пробелов внутри слова.";
+    } else if (legacy && !configured && values.exclude.split(",").some((word) => word.trim())) {
+      excludeError = "Задайте совпадение, подписку, страну или протокол для этого фильтра.";
+    }
+    return {
+      invalidCountry, includeError, excludeError, configured,
+      valid: !includeError && !excludeError && !invalidCountry,
+      group: {
+        ...group, id, name: asText(group?.name, "Фильтр"),
+        subscription_ids: values.sources, countries, protocols,
+        [includeField]: values.include, [excludeField]: values.exclude,
+      },
+    };
   }
-  function memberIDs(group: JsonObject): string[] {
-    return nodes.filter((node) => nodeMatchesUserGroup(group, node)).map((node) => asText(node.id, "")).filter(Boolean);
+
+  function update(patch: Partial<typeof fields>) {
+    const next = { ...fields, ...patch };
+    const draft = filterDraft(next);
+    setFields(next);
+    setPreviewLimit(NODE_FILTER_PAGE_SIZE);
+    onEdit(draft.configured ? draft.group : null, Boolean(draft.valid));
   }
+
+  const draft = filterDraft(fields);
+  const {invalidCountry, includeError, excludeError} = draft;
+  const showPreview = visible && !loading && draft.valid;
+  const match = draft.configured
+    ? legacy ? (node: JsonObject) => nodeMatchesUserGroup(draft.group, node) : filteredNodeMatcher(draft.group)
+    : (node: JsonObject) => node.enabled !== false && Boolean(node.subscription_id) && node.source_type !== "standalone-server";
+  const matching = showPreview ? nodes.filter(match) : [];
+  const query = normalizeFilterName(previewQuery);
+  const found = query ? matching.filter((node) =>
+    normalizeFilterName([node.label, node.subscription_display_name, node.protocol, protocolLabel(node.protocol)].join(" ")).includes(query)
+  ) : matching;
+  const sourceValue = sources.length > 1 ? "*saved-sources" : sources[0] ?? "";
+  const availableSources = new Set(subscriptions.map((item) => asText(item.id, "")));
   return (
-    <section className="subscription-node-group-editor" aria-label={tr("Группы по правилам")}>
-      <div className="subscription-location-heading">
-        <div><strong>{tr("Группы по правилам")}</strong><small>{tr("Состав обновляется по условиям после загрузки подписки. Смена названия узла не влияет на выбор по подписке, стране и протоколу.")}</small></div>
+    <section className="subscription-node-filter" aria-label={group ? nodeFilterTitle(group, locale) : tr("Фильтр узлов")}>
+      {!draft.valid ? <input type="hidden" name="invalid_node_filter" value="1" /> : null}
+      {legacy && group ? <strong>{nodeFilterTitle(group, locale)}</strong> : null}
+      <div className="subscription-node-filter-fields">
+        <label className="field">{tr("Совпадение")}
+          <input value={include} maxLength={legacy ? 128 : undefined} aria-invalid={Boolean(includeError)} onChange={(event) => update({include: event.target.value})} />
+          {legacy ? <small>{tr("Все указанные части должны быть в названии узла.")}</small> : null}
+          {includeError ? <small className="field-error" role="alert">{tr(includeError)}</small> : null}
+        </label>
+        <label className="field">{tr("Исключение")}
+          <input value={exclude} maxLength={legacy ? 128 : undefined} aria-invalid={Boolean(excludeError)} onChange={(event) => update({exclude: event.target.value})} />
+          {legacy && !excludeError ? <small>{tr("Исключается только целое слово, без учёта регистра.")}</small> : null}
+          {excludeError ? <small className="field-error" role="alert">{tr(excludeError)}</small> : null}
+        </label>
       </div>
-      {groups.map((group) => {
-        const id = asText(group.id, "");
-        const old = originalGroups.find((item) => asText(item.id, "") === id);
-        const before = new Set(old ? memberIDs(old) : []);
-        const after = new Set(memberIDs(group));
-        const added = [...after].filter((item) => !before.has(item));
-        const removed = [...before].filter((item) => !after.has(item));
-        const invalidCountry = asStringList(group.countries).some((value) => !/^[A-Z]{2}$/.test(value));
-        const invalidExcludedWord = asText(group.name_excludes, "").split(",").some((value) => value.trim() !== "" && !/^[\p{L}\p{N}]+$/u.test(value.trim()));
-        return (
-          <div className="subscription-node-group-definition" key={id}>
-            <div className="subscription-node-group-title">
-              <label className="field">{tr("Название группы")}<input value={asText(group.name, "")} maxLength={128} onChange={(event) => update(id, "name", event.target.value)} /></label>
-              <button type="button" className="button button-ghost" onClick={() => onChange(groups.filter((item) => asText(item.id, "") !== id))}>{tr("Удалить")}</button>
-            </div>
-            <div className="subscription-node-group-filters">
-              <label className="field">{tr("Подписки")}<select value={asStringList(group.subscription_ids)[0] ?? ""} onChange={(event) => update(id, "subscription_ids", event.target.value ? [event.target.value] : [])}>
-                <option value="">{tr("Любой источник (старое правило)")}</option>
-                <option value="*">{tr("Все подписки")}</option>
-                {subscriptions.map((item) => <option key={asText(item.id, "")} value={asText(item.id, "")}>{asText(item.display_name, asText(item.id, ""))}</option>)}
-              </select></label>
-              <label className="field">{tr("Страны ISO, через запятую")}<input value={asStringList(group.countries).join(", ")} placeholder="CA, DE" aria-invalid={invalidCountry} onChange={(event) => update(id, "countries", event.target.value.toUpperCase().split(/[\s,]+/).filter(Boolean))} />{invalidCountry ? <small className="field-error">{tr("Для эмодзи используйте поле имени узла.")}</small> : null}</label>
-              <label className="field">{tr("Протоколы, через запятую")}<input value={asStringList(group.protocols).join(", ")} placeholder="vless, hysteria2" onChange={(event) => update(id, "protocols", event.target.value.toLowerCase().split(/[\s,]+/).filter(Boolean))} /></label>
-              <label className="field">{tr("Имя или эмодзи узла (через запятую)")}<input value={asText(group.name_contains, "")} maxLength={128} placeholder={tr("Например: premium")} onChange={(event) => update(id, "name_contains", event.target.value)} /><small>{tr("Все указанные части должны быть в названии узла.")}</small></label>
-              <label className="field">{tr("Исключить слова из имени (через запятую)")}<input value={asText(group.name_excludes, "")} maxLength={128} placeholder={tr("Например: тест, резерв")} aria-invalid={invalidExcludedWord} onChange={(event) => update(id, "name_excludes", event.target.value)} /><small className={invalidExcludedWord ? "field-error" : undefined}>{invalidExcludedWord ? tr("Введите отдельные слова через запятую, без пробелов внутри слова.") : tr("Исключается только целое слово, без учёта регистра.")}</small></label>
-            </div>
-            <div className="subscription-node-group-preview" role="status">
-              {tr("Сейчас совпадает: {count}; добавится: {added}; исчезнет: {removed}", { count: after.size, added: added.length, removed: removed.length })}
-              {added.length || removed.length ? <small>{[...added.map((item) => `+ ${item}`), ...removed.map((item) => `− ${item}`)].slice(0, 8).join(" · ")}</small> : null}
-            </div>
-          </div>
-        );
-      })}
-      <div className="subscription-node-group-add">
-        <label className="field">{tr("Новая группа")}<input value={newName} onChange={(event) => setNewName(event.target.value)} maxLength={128} placeholder={tr("Например: основной маршрут")} /></label>
-        <label className="field">{tr("Подписка")}<select value={newSubscription} onChange={(event) => setNewSubscription(event.target.value)}><option value="">{tr("Выберите подписку")}</option><option value="*">{tr("Все подписки")}</option>{subscriptions.map((item) => <option key={asText(item.id, "")} value={asText(item.id, "")}>{asText(item.display_name, asText(item.id, ""))}</option>)}</select></label>
-        <button type="button" className="button button-secondary" disabled={!newName.trim() || !newSubscription || groups.length >= 32} onClick={() => {
-          const id = entityIdFromName(newName, new Set(groups.map((group) => asText(group.id, ""))), "group");
-          onChange([...groups, { id, name: newName.trim(), subscription_ids: [newSubscription], countries: [], protocols: [], name_contains: "", name_excludes: "" }]);
-          setNewName("");
-          setNewSubscription("");
-        }}>{tr("Добавить группу")}</button>
-      </div>
+      {!legacy ? <small>{tr("Любой фрагмент через запятую. В двойных кавычках — полное имя. Исключения имеют приоритет.")}</small> : null}
+      <details className="subscription-node-filter-scope" open={scopeInitiallyOpen}>
+        <summary>{tr("Подписка, страны и протоколы")}</summary>
+        <div className="subscription-node-filter-fields subscription-node-filter-scope-fields">
+          <label className="field">{tr("Подписка")}
+            <select value={sourceValue} onChange={(event) => update({sources: event.target.value ? [event.target.value] : []})}>
+              <option value="">{tr(legacy ? "Любой источник (старое правило)" : "Все подписки")}</option>
+              {sources.length > 1 ? <option value="*saved-sources" disabled>{tr("Сохранённые подписки")}</option> : null}
+              {legacy || sourceValue === "*" ? <option value="*">{tr("Все подписки")}</option> : null}
+              {sourceValue && sources.length === 1 && sourceValue !== "*" && !availableSources.has(sourceValue)
+                ? <option value={sourceValue} disabled>{sourceValue}</option> : null}
+              {subscriptions.map((item) => <option key={asText(item.id, "")} value={asText(item.id, "")}>{asText(item.display_name, asText(item.id, ""))}</option>)}
+            </select>
+          </label>
+          <label className="field">{tr("Страны ISO, через запятую")}
+            <input value={countriesText} placeholder="CA, DE" aria-invalid={invalidCountry} onChange={(event) => update({countriesText: event.target.value})} />
+            {invalidCountry ? <small className="field-error">{tr("Для эмодзи используйте поле имени узла.")}</small> : null}
+          </label>
+          <label className="field">{tr("Протоколы, через запятую")}
+            <input value={protocolsText} placeholder="vless, hysteria2" onChange={(event) => update({protocolsText: event.target.value})} />
+          </label>
+        </div>
+      </details>
+      {showPreview ? <div className="subscription-node-filter-preview">
+        <div className="subscription-filter-results-header">
+          <strong id={previewLabel} role="status">{tr("Подходящие узлы: {count}", {count: matching.length})}</strong>
+          {matching.length ? <label className="field subscription-filter-search">
+            <input type="search" aria-label={tr("Поиск по списку узлов")} placeholder={tr("Поиск по списку узлов")} value={previewQuery} onChange={(event) => {
+              setPreviewQuery(event.target.value);
+              setPreviewLimit(NODE_FILTER_PAGE_SIZE);
+            }} onKeyDown={(event) => { if (event.key === "Enter") event.preventDefault(); }} />
+          </label> : null}
+        </div>
+        {found.length ? <div className="subscription-filter-results-scroll" role="region" aria-labelledby={previewLabel} tabIndex={0}>
+          <ul className="subscription-filter-results">
+            {found.slice(0, previewLimit).map((node) => <li key={asText(node.id, asText(node.location_key, ""))}>
+              <strong dir="auto">{asText(node.label, asText(node.id, ""))}</strong>
+              <small dir="auto">{asText(node.subscription_display_name, asText(node.subscription_id, ""))}</small>
+              <small dir="ltr">{protocolLabel(node.protocol)}</small>
+            </li>)}
+          </ul>
+        </div> : <p>{tr("Узлы не найдены.")}</p>}
+        {found.length > previewLimit ? <div className="subscription-filter-results-footer">
+          <small>{tr("Показано {shown} из {total}", {shown: previewLimit, total: found.length})}</small>
+          <button type="button" className="button button-ghost" onClick={() => setPreviewLimit((limit) => limit + NODE_FILTER_PAGE_SIZE)}>{tr("Показать ещё узлы")}</button>
+        </div> : null}
+      </div> : null}
+      {group ? <div className="subscription-node-filter-actions">
+        <button type="button" className="button button-ghost" onClick={() => update({include: "", exclude: "", sources: [], countriesText: "", protocolsText: ""})}>{tr("Удалить фильтр")}</button>
+      </div> : null}
     </section>
   );
 }

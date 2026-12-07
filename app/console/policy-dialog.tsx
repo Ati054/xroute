@@ -4,7 +4,7 @@ import { JsonObject, deleteCollectionItem, getSubscriptionNodes, saveCurrentDraf
 import { useLanguage } from "../i18n";
 import { withoutRetiredURLTestSettings } from "../urltest-settings";
 import { routingMonitorValues } from "./routing";
-import { CatalogServiceAdder, DirectServicePackPicker, PINPOINT_DOMAINS_BY_PACK, PolicySelectionMode, SubscriptionLocationPicker, SubscriptionNodeGroupEditor, Toggle, asObject, asObjectList, asStringList, asText, entityIdFromName, errorMessage, initialPolicySelectionOrder, itemName, mergePinpointDomains, normalizePolicySelectionMode, parsePinpointDomains, policySelectionMirrorsFromOrder, withDeploymentReadiness, withoutServicePackReferences } from "./shared";
+import { CatalogServiceAdder, DirectServicePackPicker, PINPOINT_DOMAINS_BY_PACK, PolicySelectionMode, SubscriptionLocationPicker, Toggle, asObject, asObjectList, asStringList, asText, entityIdFromName, errorMessage, initialPolicySelectionOrder, itemName, mergePinpointDomains, normalizePolicySelectionMode, parsePinpointDomains, policySelectionMirrorsFromOrder, withDeploymentReadiness, withoutServicePackReferences } from "./shared";
 import { FormEvent, useEffect, useRef, useState } from "react";
 
 function CustomRouteEditor({ rules, onChange }: { rules: JsonObject[]; onChange: (rules: JsonObject[]) => void }) {
@@ -99,8 +99,10 @@ export function PolicyDialog({
   const [selectionOrder, setSelectionOrder] = useState<string[]>(
     () => initialSelectionOrderKey.split("\n").filter(Boolean),
   );
+  const selectionEdited = useRef(false);
   const [nodeGroups, setNodeGroups] = useState<JsonObject[]>(
-    () => asObjectList(existingPolicy.node_groups),
+    () => asObjectList(existingPolicy.node_groups).filter((group) =>
+      !group.provider_group_id || selectionOrder.includes(`group:${asText(group.id, "")}`)),
   );
   const [customRoutes, setCustomRoutes] = useState<JsonObject[]>(
     () => asObjectList(existingPolicy.custom_routes),
@@ -181,7 +183,7 @@ export function PolicyDialog({
         setSubscriptionNodes(liveNodes);
         setNodesError("");
         const savedOrder = initialSelectionOrderKey.split("\n").filter(Boolean);
-        if (savedOrder.length && liveNodes.length) {
+        if (!selectionEdited.current && savedOrder.length && liveNodes.length) {
           const mirrors = policySelectionMirrorsFromOrder(savedOrder, liveNodes);
           setSelectedCountries(mirrors.countries);
           setSelectedLocations(mirrors.locations);
@@ -264,6 +266,9 @@ export function PolicyDialog({
     setSaveError("");
     const data = new FormData(event.currentTarget);
     try {
+      if (data.has("invalid_node_filter")) {
+        throw new Error(tr("Исправьте условия фильтра узлов."));
+      }
       if (
         !selectedCountries.length &&
         !selectedLocations.length &&
@@ -473,13 +478,6 @@ export function PolicyDialog({
                 </div>
               </fieldset>
               <section className="subscription-location-picker form-span">
-                <SubscriptionNodeGroupEditor
-                  groups={nodeGroups}
-                  originalGroups={asObjectList(existingPolicy.node_groups)}
-                  nodes={subscriptionNodes}
-                  subscriptions={asObjectList(config.subscriptions).filter((item) => item.enabled !== false)}
-                  onChange={setNodeGroups}
-                />
                 {nodesBusy ? (
                   <div className="subscription-discovery-empty">{tr("Загружаю расположения из подписок…")}</div>
                 ) : nodesError ? (
@@ -488,7 +486,10 @@ export function PolicyDialog({
                 {!nodesBusy || wireguardExits.length > 0 || reverseVlessExits.length > 0 ? (
                   <SubscriptionLocationPicker
                     nodes={subscriptionNodes}
+                    loadingNodes={nodesBusy}
+                    subscriptions={asObjectList(config.subscriptions).filter((item) => item.enabled !== false && item.source_kind !== "server")}
                     nodeGroups={nodeGroups}
+                    standaloneSubscriptionIds={asObjectList(config.subscriptions).filter((item) => item.source_kind === "server").map((item) => asText(item.id, ""))}
                     wireguardExits={wireguardExits}
                     reverseVlessExits={reverseVlessExits}
                     mode={mode}
@@ -504,7 +505,11 @@ export function PolicyDialog({
                     onCountriesChange={setSelectedCountries}
                     onLocationsChange={setSelectedLocations}
                     onWireguardExitsChange={setSelectedWireguardExits}
-                    onSelectionOrderChange={setSelectionOrder}
+                    onSelectionOrderChange={(order) => {
+                      selectionEdited.current = true;
+                      setSelectionOrder(order);
+                    }}
+                    onNodeGroupsChange={setNodeGroups}
                     onCandidateServiceIdsChange={setCandidateServiceIds}
                     onCandidateServiceAccessChange={setCandidateServiceAccess}
                     onCustomPackAdded={(pack) => {

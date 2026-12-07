@@ -1,13 +1,43 @@
 package controlplane
 
 import (
+	"context"
 	"encoding/base64"
+	"encoding/json"
 	"strings"
 	"testing"
 )
 
+func TestVLESSShareLinkRealityAndEncryption(t *testing.T) {
+	const key = "3p7bfXt9wbTTW2HC7OQ1Nz-DQ8hbeGdNrfx-FG-IK08"
+	const link = "vless://" + catalogIntegrationUUID + "@edge.example.test:443?security=reality&sni=front.example.test"
+	valid := link + "&pbk=" + key
+	bad := link + "&pbk=bad&sid=z"
+	var got int
+	stats, err := walkProxySubscription(context.Background(), []byte(valid+"\n"+bad), subscriptionWalkOptions{}, func(node map[string]any) error {
+		got++
+		if node["_native_xray"] != nil || node["_uuid"] != catalogIntegrationUUID {
+			t.Fatal("ordinary VLESS link changed its stored representation")
+		}
+		return nil
+	})
+	if err != nil || got != 1 || stats.InvalidXrayReality != 1 || stats.SkipReasons.RealityKey != 1 || stats.SkipReasons.RealityID != 1 {
+		t.Fatalf("mixed REALITY links: accepted=%d, stats=%+v, err=%v", got, stats, err)
+	}
+	encryption := "mlkem768x25519plus.native.1rtt." + key
+	nodes, err := parseProxySubscription([]byte(valid+"&encryption="+encryption), 1)
+	if err != nil || len(nodes) != 1 {
+		t.Fatalf("encrypted VLESS URI: %v", err)
+	}
+	var native map[string]any
+	if err := json.Unmarshal([]byte(subscriptionText(nodes[0]["_native_xray"])), &native); err != nil ||
+		subscriptionObject(native["settings"])["encryption"] != encryption {
+		t.Fatalf("native VLESS encryption lost: %v", err)
+	}
+}
+
 func TestSubscriptionIDsDoNotDependOnFeedOrder(t *testing.T) {
-	links := []string{"vless://2f1c08fc-3f43-4e95-8f57-f8bded750a1a@one.example.test:443?security=tls&type=ws#Warsaw", "vless://2f1c08fc-3f43-4e95-8f57-f8bded750a1a@one.example.test:443?security=reality&type=tcp&sni=one.example.test&pbk=public#Warsaw", "hy2://password@two.example.test:443", "vless://2f1c08fc-3f43-4e95-8f57-f8bded750a1a@three.example.test:443?security=tls"}
+	links := []string{"vless://2f1c08fc-3f43-4e95-8f57-f8bded750a1a@one.example.test:443?security=tls&type=ws#Warsaw", "vless://2f1c08fc-3f43-4e95-8f57-f8bded750a1a@one.example.test:443?security=reality&type=tcp&sni=one.example.test&pbk=3p7bfXt9wbTTW2HC7OQ1Nz-DQ8hbeGdNrfx-FG-IK08#Warsaw", "hy2://password@two.example.test:443", "vless://2f1c08fc-3f43-4e95-8f57-f8bded750a1a@three.example.test:443?security=tls"}
 	a, err := parseProxySubscription([]byte(strings.Join(links, "\n")), 10)
 	if err != nil {
 		t.Fatal(err)
@@ -26,6 +56,27 @@ func TestSubscriptionIDsDoNotDependOnFeedOrder(t *testing.T) {
 	}
 	if a[0]["id"] == a[1]["id"] {
 		t.Fatal("different protocols merged")
+	}
+}
+
+func TestVLESSShareLinkStandaloneECHAndTCPHeader(t *testing.T) {
+	const prefix = "vless://" + catalogIntegrationUUID + "@edge.example.test:443?"
+	const ech = "AAT+DQAA"
+	for _, test := range []struct{ query, field, value string }{
+		{"security=tls&ech=AAT%2BDQAA", "echConfigList", ech},
+		{"type=tcp&headerType=http&host=front.example.test&path=%2Fservice", "Host", "front.example.test"},
+		{"headerType=http&path=%2Ffirst,%2Fsecond", "path", "/second"},
+	} {
+		node, err := parseSubscriptionVLESSLink(prefix+test.query, 0)
+		native := subscriptionText(node["_native_xray"])
+		if err != nil || !strings.Contains(native, `"`+test.field+`"`) || !strings.Contains(native, `"`+test.value+`"`) {
+			t.Fatalf("option %s was lost: %v", test.field, err)
+		}
+	}
+	for _, query := range []string{"security=tls&ech=invalid", "security=none&ech=AAT%2BDQAA", "type=ws&headerType=http", "headerType=http&request=custom"} {
+		if _, err := parseSubscriptionVLESSLink(prefix+query, 0); err == nil {
+			t.Fatalf("accepted incompatible settings: %s", query)
+		}
 	}
 }
 

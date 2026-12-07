@@ -53,6 +53,11 @@ func (server *Server) scheduleLifecycleImageUpdate(response http.ResponseWriter,
 		server.writeErrorResponse(response, request, http.StatusServiceUnavailable, "persistent_storage_read_only", "Persistent storage is not writable; image update was not started.")
 		return
 	}
+	lease := server.acquireImageUploadLease(response, request)
+	if lease == nil {
+		return
+	}
+	defer lease.Close()
 	config, err := server.getDraft()
 	if err != nil {
 		server.internalStateError(response, request, err)

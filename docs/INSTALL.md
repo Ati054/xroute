@@ -1,4 +1,4 @@
-# Install XRoute 1.7.8
+# Install XRoute 1.7.9
 
 > New installations use `XROUTE` ownership labels. Upgraded installations keep
 > `SB-GATEWAY` labels and their existing paths; use that prefix in the examples
@@ -34,11 +34,11 @@ are not treated as duplicate service configuration.
 
 ## Release files
 
-Download the assets from [release 1.7.8](https://github.com/Ati054/xroute/releases/tag/v1.7.8):
+Download the assets from [release 1.7.9](https://github.com/Ati054/xroute/releases/tag/v1.7.9):
 
-- `xroute-1.7.8-routeros-bundle.zip`
-- `xroute-1.7.8-routeros-bundle.zip.sha256`
-- For x86_64 CHR, use `xroute-1.7.8-routeros-amd64-bundle.zip` and its `.sha256`
+- `xroute-1.7.9-routeros-bundle.zip`
+- `xroute-1.7.9-routeros-bundle.zip.sha256`
+- For x86_64 CHR, use `xroute-1.7.9-routeros-amd64-bundle.zip` and its `.sha256`
   instead. RouterOS architecture names `x86` and `x86_64` both need AMD64.
 
 The ZIP is downloaded and extracted **on your computer**. The router does not
@@ -51,26 +51,26 @@ need GitHub access. It contains:
 
 Verify the bundle before extracting it.
 The commands below show ARM64 filenames; use the AMD64 bundle and
-`xroute-1.7.8-linux-amd64.tar.sha256` for CHR.
+`xroute-1.7.9-linux-amd64.tar.sha256` for CHR.
 
 PowerShell:
 
 ```powershell
-(Get-FileHash .\xroute-1.7.8-routeros-bundle.zip -Algorithm SHA256).Hash
-Get-Content .\xroute-1.7.8-routeros-bundle.zip.sha256
+(Get-FileHash .\xroute-1.7.9-routeros-bundle.zip -Algorithm SHA256).Hash
+Get-Content .\xroute-1.7.9-routeros-bundle.zip.sha256
 ```
 
 Linux or macOS:
 
 ```sh
-sha256sum -c xroute-1.7.8-routeros-bundle.zip.sha256
+sha256sum -c xroute-1.7.9-routeros-bundle.zip.sha256
 ```
 
 After extraction, open a terminal inside the ready `xroute/` folder and
 verify the container archive too:
 
 ```sh
-sha256sum -c xroute-1.7.8-linux-arm64.tar.sha256
+sha256sum -c xroute-1.7.9-linux-arm64.tar.sha256
 ```
 
 Use the expected SHA-256 from the matching archive's `.sha256` file and manifest
@@ -115,9 +115,9 @@ updates from the web panel.
    ```text
    usb1/xroute/
      setup.rsc
-     xroute-1.7.8-linux-arm64.tar
-     xroute-1.7.8-linux-arm64.tar.sha256
-     xroute-1.7.8-linux-arm64.manifest.json
+     xroute-1.7.9-linux-arm64.tar
+     xroute-1.7.9-linux-arm64.tar.sha256
+     xroute-1.7.9-linux-arm64.manifest.json
    ```
 
 2. In the MikroTik terminal, run:
@@ -198,8 +198,8 @@ addresses match the router. The default image and root paths for this release
 are:
 
 ```routeros
-:global "SB_IMAGE_FILE" "usb1/xroute/xroute-1.7.8-linux-arm64.tar"
-:global "SB_ROOT_DIR" "usb1/xroute/root-1.7.8"
+:global "SB_IMAGE_FILE" "usb1/xroute/xroute-1.7.9-linux-arm64.tar"
+:global "SB_ROOT_DIR" "usb1/xroute/root-1.7.9"
 ```
 
 ### Upload and install manually
@@ -218,7 +218,7 @@ usb1/xroute/
   variables.rsc
   watchdog.rsc
   webfig-bootstrap.rsc
-  xroute-1.7.8-linux-arm64.tar
+  xroute-1.7.9-linux-arm64.tar
 ```
 
 Copy the contents of the bundle's `routeros/` directory, not the directory

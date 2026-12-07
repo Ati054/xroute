@@ -319,7 +319,8 @@ func addSubscriptionXrayOutbound(ctx context.Context, options RuntimeOptions, ta
 	}
 	output, err := command(ctx, options.XrayBinary, "api", "ado", "--server="+options.XrayAPIServer, path)
 	if err != nil && !strings.Contains(strings.ToLower(string(output)), "already") {
-		return fmt.Errorf("Xray rejected subscription update outbound: %w: %s", err, strings.TrimSpace(string(output)))
+		// Xray's parse errors may echo a credential from the outbound document.
+		return errors.New("Xray rejected subscription update outbound")
 	}
 	return nil
 }

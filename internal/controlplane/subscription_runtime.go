@@ -23,8 +23,48 @@ func (err subscriptionRuntimeError) Error() string { return "subscription runtim
 func (err subscriptionRuntimeError) Unwrap() error { return err.cause }
 
 func mustSubscriptionSourceRevision(subscription map[string]any) string {
+	if subscriptionUsesLocalImport(subscription) {
+		revision, _ := revisionFor(map[string]any{
+			"id": subscription["id"], "source_kind": subscription["source_kind"], "file_source_id": subscription["file_source_id"],
+		})
+		return revision
+	}
+	return mustSubscriptionSettingsRevision(subscription)
+}
+
+func mustSubscriptionSettingsRevision(subscription map[string]any) string {
 	revision, _ := revisionFor(subscription)
 	return revision
+}
+
+func subscriptionUsesLocalImport(subscription map[string]any) bool {
+	return subscription["source_kind"] == "file" || subscription["source_kind"] == "server"
+}
+
+const standaloneInventoryPrefix = "server:"
+
+func standaloneInventoryKey(subscription map[string]any) string {
+	if !subscriptionUsesLocalImport(subscription) {
+		revision, _ := revisionFor(map[string]any{"id": subscription["id"], "url_secret_ref": subscription["url_secret_ref"]})
+		return standaloneInventoryPrefix + revision
+	}
+	return standaloneInventoryPrefix + mustSubscriptionSourceRevision(subscription)
+}
+
+func subscriptionInventoryKey(state, subscription map[string]any) string {
+	key := standaloneInventoryKey(subscription)
+	if _, exists := state[key]; exists {
+		return key
+	}
+	return subscriptionText(subscription["id"])
+}
+
+func subscriptionInventoryMatchesSource(subscription, entry map[string]any) bool {
+	if subscriptionUsesLocalImport(subscription) || subscriptionUsesLocalImport(entry) {
+		return subscriptionUsesLocalImport(subscription) && subscription["source_kind"] == entry["source_kind"] &&
+			entry["source_revision"] == mustSubscriptionSourceRevision(subscription)
+	}
+	return true
 }
 
 // Publication holds mutationMu -> subscriptionMu -> configMu. A download that
@@ -150,7 +190,7 @@ func (server *Server) activatePendingSubscription(ctx context.Context) (bool, er
 			continue
 		}
 		id := subscriptionText(subscription["id"])
-		entry, _ := state[id].(map[string]any)
+		entry, _ := state[subscriptionInventoryKey(state, subscription)].(map[string]any)
 		fingerprint := subscriptionText(entry["fingerprint"])
 		// A manually refreshed draft with a new URL/options is not approved yet.
 		if fingerprint == "" || entry["source_revision"] != mustSubscriptionSourceRevision(subscription) {

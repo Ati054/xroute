@@ -12,27 +12,35 @@ import (
 	"io"
 	"strconv"
 	"strings"
+	"unicode"
 	"unicode/utf8"
 )
 
 type subscriptionWalkOptions struct {
-	MaxNodes      int // Zero means no count quota; positive quotas count supported URI lines.
+	MaxNodes      int // Zero means no count quota; positive quotas count supported entries.
 	MaxBytes      int // Bounds both encoded input and decoded text; at most 8 MiB.
 	MaxLineBytes  int // Explicit single-link resource protection, independent of count.
 	MaxIndexBytes int // Bounds pointer-free identity and used-ID backing arrays.
 }
 
 type subscriptionWalkStats struct {
-	SupportedLines int
-	ValidNodes     int
-	SkippedNodes   int
-	EmittedNodes   int
-	DecodedBytes   int
+	SupportedLines     int
+	ValidNodes         int
+	SkippedNodes       int
+	InvalidXrayReality int
+	SkipReasons        subscriptionSkipReasons
+	EmittedNodes       int
+	DecodedBytes       int
 }
 
 type subscriptionSource struct {
 	body     []byte
 	encoding *base64.Encoding
+	isJSON   bool
+}
+
+func trimSubscriptionDocument(body []byte) []byte {
+	return bytes.TrimSpace(bytes.TrimPrefix(bytes.TrimSpace(body), []byte("\xef\xbb\xbf")))
 }
 
 func (source subscriptionSource) reader(ctx context.Context) io.Reader {
@@ -102,27 +110,37 @@ func asciiSchemeAt(body []byte, offset int, scheme string) bool {
 }
 
 func subscriptionPlainText(body []byte) bool {
-	for index, value := range body {
-		if (value == 'v' || value == 'V') && asciiSchemeAt(body, index, "vless://") {
-			return true
+	for offset := 0; offset < len(body); {
+		colon := bytes.Index(body[offset:], []byte("://"))
+		if colon < 0 {
+			return false
 		}
-		if (value == 'h' || value == 'H') && (asciiSchemeAt(body, index, "hy2://") || asciiSchemeAt(body, index, "hysteria2://")) {
-			return true
+		colon += offset
+		for _, scheme := range subscriptionLinkSchemes {
+			if start := colon - len(scheme); start >= 0 && asciiSchemeAt(body, start, scheme) {
+				return true
+			}
 		}
+		offset = colon + 3
 	}
 	return false
 }
 
 // Validate the complete decoded tail before allowing any publication callback.
-func subscriptionDecodedSize(ctx context.Context, source subscriptionSource, maximum int) (int, error) {
+func inspectDecodedSubscription(ctx context.Context, source subscriptionSource, maximum int) (int, bool, error) {
 	reader := source.reader(ctx)
 	var buffer [16<<10 + utf8.UTFMax]byte
 	carry, total := 0, 0
+	var first rune = -1
+	inHashComment := false
+	var prefix [4096]byte
+	prefixBytes := 0
 	for {
 		n, err := reader.Read(buffer[carry : len(buffer)-utf8.UTFMax])
+		prefixBytes += copy(prefix[prefixBytes:], buffer[carry:carry+n])
 		total += n
 		if total > maximum {
-			return 0, subscriptionResourceError()
+			return 0, false, subscriptionResourceError()
 		}
 		end := carry + n
 		position := 0
@@ -132,19 +150,29 @@ func subscriptionDecodedSize(ctx context.Context, source subscriptionSource, max
 			}
 			value, size := utf8.DecodeRune(buffer[position:end])
 			if value == utf8.RuneError && size == 1 {
-				return 0, subscriptionContentError()
+				return 0, false, subscriptionContentError()
+			}
+			if first < 0 {
+				switch {
+				case inHashComment:
+					inHashComment = value != '\n' && value != '\r'
+				case value == '#':
+					inHashComment = true
+				case value != '\uFEFF' && !unicode.IsSpace(value):
+					first = value
+				}
 			}
 			position += size
 		}
 		carry = copy(buffer[:], buffer[position:end])
 		if err != nil {
 			if ctx.Err() != nil {
-				return 0, ctx.Err()
+				return 0, false, ctx.Err()
 			}
 			if !errors.Is(err, io.EOF) || carry != 0 {
-				return 0, subscriptionContentError()
+				return 0, false, subscriptionContentError()
 			}
-			return total, nil
+			return total, first == '{' || first == '[' || recognizedStructuredSubscription(prefix[:prefixBytes]), nil
 		}
 	}
 }
@@ -156,18 +184,23 @@ func prepareSubscriptionSource(ctx context.Context, body []byte, maximum int) (s
 	if len(body) > maximum {
 		return subscriptionSource{}, 0, subscriptionResourceError()
 	}
-	body = bytes.TrimSpace(body)
+	body = trimSubscriptionDocument(body)
 	if len(body) == 0 || !utf8.Valid(body) {
 		return subscriptionSource{}, 0, subscriptionContentError()
 	}
 	source := subscriptionSource{body: body}
+	if recognizedStructuredSubscription(body) {
+		source.isJSON = true
+		return source, len(body), nil
+	}
 	if subscriptionPlainText(body) {
 		return source, len(body), ctx.Err()
 	}
 	for _, encoding := range []*base64.Encoding{base64.RawURLEncoding, base64.URLEncoding, base64.RawStdEncoding, base64.StdEncoding} {
 		source.encoding = encoding
-		size, err := subscriptionDecodedSize(ctx, source, maximum)
+		size, isJSON, err := inspectDecodedSubscription(ctx, source, maximum)
 		if err == nil {
+			source.isJSON = isJSON
 			return source, size, nil
 		}
 		if ctx.Err() != nil {
@@ -200,7 +233,7 @@ func walkSubscriptionLines(ctx context.Context, source subscriptionSource, lineM
 			return subscriptionResourceError()
 		}
 		link := strings.TrimSpace(string(scanner.Bytes()))
-		if !strings.EqualFold(subscriptionPrefix(link, 8), "vless://") && !strings.EqualFold(subscriptionPrefix(link, 6), "hy2://") && !strings.EqualFold(subscriptionPrefix(link, 12), "hysteria2://") {
+		if subscriptionLinkScheme(link) == "" {
 			continue
 		}
 		ordinal++
@@ -220,13 +253,15 @@ func walkSubscriptionLines(ctx context.Context, source subscriptionSource, lineM
 	return nil
 }
 
-func subscriptionPrefix(value string, length int) string { return value[:min(len(value), length)] }
-
 func parseSubscriptionLine(link string, ordinal int) (map[string]any, error) {
-	if strings.EqualFold(subscriptionPrefix(link, 8), "vless://") {
+	switch scheme := subscriptionLinkScheme(link); scheme {
+	case "vless":
 		return parseSubscriptionVLESSLink(link, ordinal)
+	case "hysteria2", "hy2":
+		return parseSubscriptionHysteria2Link(link, ordinal)
+	default:
+		return parseAdditionalSubscriptionLink(link, scheme)
 	}
-	return parseSubscriptionHysteria2Link(link, ordinal)
 }
 
 type subscriptionIdentityKey [12]byte
@@ -349,9 +384,20 @@ func walkProxySubscription(ctx context.Context, body []byte, options subscriptio
 	if err != nil {
 		return stats, err
 	}
+	if source.isJSON {
+		document := source.body
+		if source.encoding != nil {
+			document = make([]byte, size)
+			if _, err := io.ReadFull(source.reader(ctx), document); err != nil {
+				return stats, err
+			}
+			document = trimSubscriptionDocument(document)
+		}
+		return walkXrayJSONSubscription(ctx, document, options, emit)
+	}
 	stats.DecodedBytes = size
-	// Every accepted line contains a supported scheme of at least six bytes.
-	capacity := size/6 + 1
+	// Every accepted line contains a supported scheme of at least five bytes.
+	capacity := size/5 + 1
 	if options.MaxNodes > 0 {
 		capacity = min(capacity, options.MaxNodes)
 	}
@@ -368,7 +414,7 @@ func walkProxySubscription(ctx context.Context, body []byte, options subscriptio
 		}
 		node, err := parseSubscriptionLine(link, ordinal)
 		if err != nil {
-			stats.SkippedNodes++
+			stats.skipNode(err)
 			if firstError == nil {
 				firstError = err
 			}
@@ -408,9 +454,7 @@ func walkProxySubscription(ctx context.Context, body []byte, options subscriptio
 			return nil // First pass already recorded legacy invalid-line semantics.
 		}
 		if repeatedSubscriptionIdentity(keys, subscriptionNodeIdentityKey(node)) {
-			body, _ := canonicalJSON([]any{node["_uuid"], node["_password"], node["_obfs_password"]})
-			digest := sha256.Sum256(body)
-			node["credential_identity"] = hex.EncodeToString(digest[:])[:24]
+			node["credential_identity"] = subscriptionCredentialIdentity(node)
 			setSubscriptionNodeID(node, 0)
 		}
 		id, err := used.assign(ctx, fmt.Sprint(node["id"]))

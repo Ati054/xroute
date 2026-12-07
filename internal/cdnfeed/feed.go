@@ -10,6 +10,7 @@ import (
 	"io"
 	"net/http"
 	"net/netip"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -17,16 +18,17 @@ import (
 
 const MaxBytes = 1 << 20
 const Interval = 15 * time.Minute
+const maxFeedEntries = 8192
 
 type Provider struct{ ID, URL, Format string }
 
 var providers = []Provider{
-	{"cloudflare", "https://www.cloudflare.com/ips-v4", "plain"},
+	{"cloudflare", "https://api.cloudflare.com/client/v4/ips", "cloudflare-ips"},
 	{"gcore", "https://api.gcore.com/cdn/public-net-list", "addresses"},
 	{"edgecenter", "https://api.edgecenter.ru/cdn/public_net_list", "addresses"},
 	{"yandex", "https://tech.cdn.yandex.net/prefixes/yc.json", "prefixes"},
 	{"beeline", "https://api-cdn.beelinecloud.ru/app/nodes/v2/ip2origin/?with_extra_zones=true", "origin-nodes"},
-	{"timeweb", "https://cdn-api.timeweb.cloud/app/nodes/v2/ip2origin/?with_extra_zones=true", "origin-nodes"},
+	{"timeweb", "https://cdn.timeweb.cloud/app/nodes/v2/ip2origin/?with_extra_zones=true", "origin-nodes"},
 }
 
 func Lookup(id string) (Provider, bool) {
@@ -96,8 +98,21 @@ func Parse(p Provider, body []byte) ([]string, error) {
 	}
 	var values []string
 	switch p.Format {
-	case "plain":
-		values = strings.Fields(string(body))
+	case "cloudflare-ips":
+		var data struct {
+			Success bool `json:"success"`
+			Result  struct {
+				IPv4 []string `json:"ipv4_cidrs"`
+				IPv6 []string `json:"ipv6_cidrs"`
+			} `json:"result"`
+		}
+		if err := json.Unmarshal(body, &data); err != nil {
+			return nil, err
+		}
+		if !data.Success || len(data.Result.IPv4) == 0 {
+			return nil, errors.New("Cloudflare IP response has no successful IPv4 result")
+		}
+		values = append(data.Result.IPv4, data.Result.IPv6...)
 	case "addresses":
 		var data struct {
 			Addresses []string `json:"addresses"`
@@ -108,6 +123,15 @@ func Parse(p Provider, body []byte) ([]string, error) {
 		}
 		if len(data.Addresses) == 0 {
 			return nil, errors.New("CDN feed has no IPv4 addresses")
+		}
+		// Gcore's public feed currently includes this internal subnet once in
+		// its IPv4 array. Never publish it to the origin allowlist. Other
+		// invalid prefixes, including a repeated subnet, fail validation.
+		if p.ID == "gcore" && len(data.Addresses)+len(data.IPv6) <= maxFeedEntries {
+			index := slices.Index(data.Addresses, "172.31.0.0/16")
+			if index >= 0 {
+				data.Addresses = slices.Delete(data.Addresses, index, index+1)
+			}
 		}
 		values = append(data.Addresses, data.IPv6...)
 	case "prefixes":
@@ -151,7 +175,7 @@ func Parse(p Provider, body []byte) ([]string, error) {
 // Validate rejects the entire feed on a malformed/private/overbroad entry.
 // IPv6 is validated too, but current public RouterOS ingress is IPv4-only.
 func Validate(values []string) ([]string, error) {
-	if len(values) == 0 || len(values) > 8192 {
+	if len(values) == 0 || len(values) > maxFeedEntries {
 		return nil, errors.New("CDN feed entry count is invalid")
 	}
 	unique := map[string]bool{}

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 
-export async function verifyPanelReview(browser, baseURL) {
+export async function verifyPanelReview(browser, baseURL, { screenshotDirectory } = {}) {
   const defaults = JSON.parse(await readFile(new URL("../../internal/controlplane/default-config.json", import.meta.url), "utf8"));
   const localeFormats = {ru: "ru-RU", en: "en-GB", fa: "fa-IR", "zh-Hans": "zh-CN", "zh-Hant": "zh-TW"};
   const prepareLabels = {ru: "Подготовить", en: "Prepare", fa: "آماده‌سازی", "zh-Hans": "准备", "zh-Hant": "準備"};
@@ -14,6 +14,7 @@ export async function verifyPanelReview(browser, baseURL) {
   const expires = "2035-02-09T14:00:00Z";
   const backup = {name: "xroute-test.sbgw", size_bytes: 100, created_at: started, ssd: true, routeros_files: false};
   const event = {action: "recovery.create", outcome: "ok", timestamp: started};
+  const serverLink = "vless://11111111-1111-4111-8111-111111111111@standalone.example.test:443?security=tls#Office";
   const result = [];
   for (const [locale, format] of Object.entries(localeFormats)) {
     const config = structuredClone(defaults);
@@ -40,6 +41,8 @@ export async function verifyPanelReview(browser, baseURL) {
       last_attempt: started, operation_timeout_seconds: 900, settings: {enabled: true, provider: "yandexcloud", email: "test@example.test", domains: ["example.test"], terms_accepted: true}};
     let backups = [];
     let recoveryUploads = 0;
+    let fileUploads = 0;
+    let serverCreates = 0;
     const context = await browser.newContext({timezoneId: "UTC", viewport: {width: locale === "en" || locale === "fa" ? 390 : 1440, height: 820}});
     await context.addInitScript(value => localStorage.setItem("sb-gateway:locale", value), locale);
     await context.route("**/*", route => new URL(route.request().url()).origin === new URL(baseURL).origin ? route.continue() : route.abort());
@@ -52,6 +55,52 @@ export async function verifyPanelReview(browser, baseURL) {
       else if (path === "/status") body = status;
       else if (path === "/drafts/current") body = draft;
       else if (path === "/client-telemetry") body = {clients: []};
+      else if (path === "/subscriptions" && request.method() === "POST") {
+        const item = request.postDataJSON();
+        assert.equal(item.source_kind, "server");
+        assert.equal(item.url, undefined);
+        if (item.server_link === "vless://invalid") {
+          return route.fulfill({status: 422, json: {error: {code: "subscription_refresh_failed", details: [{code: "invalid_node"}]}}});
+        }
+        if (item.source_kind === "server") {
+          assert.equal(item.server_link, serverLink);
+          delete item.server_link;
+          if (++serverCreates === 1) {
+            config.subscriptions.push({...item, file_source_id: "fixture-server"});
+            // The server committed the card and the node, but Chromium lost the response.
+            return route.abort("connectionreset");
+          }
+          const current = config.subscriptions.find(source => source.id === item.id);
+          assert.equal(current?.file_source_id, "fixture-server");
+          return route.fulfill({json: {item: current, revision: "draft", nodes: 1, replayed: true}});
+        }
+        assert.fail("unsupported subscription creation");
+      } else if (path === "/subscriptions/import" && request.method() === "POST") {
+        const multipart = await new Response(request.postDataBuffer(), {
+          headers: {"content-type": request.headers()["content-type"]},
+        }).formData();
+        const item = JSON.parse(multipart.get("item"));
+        assert.equal(item.id, "local-file");
+        assert.equal(item.source_kind, "file");
+        assert.equal(item.url, undefined);
+        assert.equal(await multipart.get("file").text(), fileUploads === 0 ? "[" : '{"outbounds":[]}');
+        if (++fileUploads === 1) {
+          return route.fulfill({status: 422, json: {error: {code: "subscription_refresh_failed", details: [{
+            code: "invalid_xray_reality", skipped_nodes: 4, skip_reasons: {reality_key: 4, reality_short_id: 3},
+          }]}}});
+        }
+        if (fileUploads === 2) {
+          config.subscriptions.push({...item, file_source_id: "fixture-source"});
+          return route.abort("connectionreset");
+        }
+        body = {item: config.subscriptions.at(-1), nodes: 1, replayed: true, skipped_nodes: 2, skip_reasons: {unsupported_transport: 2}};
+      } else if (path === "/subscriptions/local-file/nodes") {
+        body = {nodes: [{id: "test-node", label: "Test endpoint"}]};
+      } else if (path === "/subscriptions/local-server/refresh") {
+        assert.fail("creating a server must not require a separate refresh request");
+      } else if (path === "/subscriptions/local-server/nodes") {
+        body = {nodes: [{id: "office-node", label: "Office"}]};
+      }
       else if (path === "/tls-profiles/review/acme") body = acme;
       else if (path === "/network/tls-probe" && request.method() === "POST") {
         body = {addresses: ["192.0.2.10"], tls_version: "TLS 1.3", certificate_expires_at: expires};
@@ -132,6 +181,85 @@ export async function verifyPanelReview(browser, baseURL) {
       await page.getByRole("row").filter({hasText: "Ready device"}).locator(".status-info").waitFor();
       await page.getByRole("row").filter({hasText: "Off device"}).locator(".status-muted").waitFor();
       await navigate(3);
+      if (locale === "ru" || locale === "fa") {
+        await page.locator(".subscription-add-button").click();
+        const fileEditor = page.getByRole("dialog");
+        assert.equal(await fileEditor.locator(".subscription-location-picker").count(), 0);
+        await fileEditor.locator('input[name="display_name"]').fill("Local file");
+        const source = fileEditor.locator(".subscription-source-field");
+        const fromURL = source.locator('label:has(input[value="url"])');
+        const fileChoice = source.locator('label:has(input[value="file"])');
+        assert.equal(await fromURL.getByRole("radio").isChecked(), true);
+        assert.ok(await fileEditor.evaluate(dialog => {
+          const rect = dialog.getBoundingClientRect();
+          const controls = dialog.querySelectorAll(".subscription-source-field, .subscription-refresh-routing, .subscription-url-input");
+          return [...controls].every(control => {
+            const bounds = control.getBoundingClientRect();
+            return bounds.left >= rect.left && bounds.right <= rect.right;
+          });
+        }), locale);
+        if (screenshotDirectory && locale === "ru") {
+          await page.screenshot({path: `${screenshotDirectory}/add-source.png`, animations: "disabled"});
+        }
+        await fileChoice.click();
+        assert.equal(await fileChoice.getByRole("radio").isChecked(), true);
+        await fromURL.click();
+        assert.equal(await fileEditor.locator('input[name="url"]').count(), 1);
+        await fileChoice.click();
+        assert.equal(await fileEditor.locator('input[name="url"]').count(), 0);
+        assert.equal(await fileEditor.locator('input[name="refresh_value"]').count(), 0);
+        const fileInput = fileEditor.locator('input[type="file"]');
+        await assertPicker(fileInput);
+        assert.equal(await fileInput.getAttribute("accept"), null);
+        await fileInput.setInputFiles({name: "bad.json", mimeType: "application/json", buffer: Buffer.from("[")});
+        await fileEditor.locator('button[type="submit"]').click();
+        await fileEditor.getByRole("alert").waitFor();
+        await assertLocalized(fileEditor.getByRole("alert"));
+        assert.match(await fileEditor.getByRole("alert").innerText(), /shortId.*[:：]\s*3/u);
+        assert.equal(config.subscriptions.some(item => item.id === "local-file"), false);
+        await fileInput.setInputFiles({name: "provider-profile", mimeType: "application/octet-stream", buffer: Buffer.from('{"outbounds":[]}')});
+        await fileEditor.locator('button[type="submit"]').click();
+        await fileEditor.getByRole("alert").waitFor();
+        assert.equal(config.subscriptions.filter(item => item.id === "local-file").length, 1);
+        assert.equal(await fileInput.evaluate(input => input.files?.[0]?.name), "provider-profile");
+        await fileEditor.locator('button[type="submit"]').click();
+        await fileEditor.locator(".subscription-discovery-ready").waitFor();
+        const diagnostics = fileEditor.locator(".subscription-discovery-message");
+        assert.match(await diagnostics.innerText(), /[:：]\s*2/u);
+        await assertLocalized(diagnostics);
+        assert.equal(fileUploads, 3);
+        await fileEditor.locator(".modal-close").click();
+        await fileEditor.waitFor({state: "hidden"});
+
+        assert.equal(await page.locator(".subscription-add-button").count(), 1);
+        await page.locator(".subscription-add-button").click();
+        const serverEditor = page.getByRole("dialog");
+        await serverEditor.locator('input[name="display_name"]').fill("Local server");
+        const link = serverEditor.locator('input[name="url"]');
+        await link.fill("vless://invalid");
+        await serverEditor.locator('button[type="submit"]').click();
+        await serverEditor.getByRole("alert").waitFor();
+        assert.equal(config.subscriptions.some(item => item.id === "local-server"), false);
+        await link.fill("https://provider.example.test/feed");
+        assert.equal(await link.getAttribute("type"), "text");
+        assert.equal(await serverEditor.locator('input[name="refresh_value"]').count(), 1);
+        await link.fill(serverLink);
+        assert.equal(await link.getAttribute("type"), "password");
+        assert.equal(await serverEditor.locator('input[name="refresh_value"]').count(), 0);
+        if (screenshotDirectory && locale === "ru") {
+          await page.screenshot({path: `${screenshotDirectory}/server-link.png`, animations: "disabled"});
+        }
+        await serverEditor.locator('button[type="submit"]').click();
+        await serverEditor.getByRole("alert").waitFor();
+        assert.equal(await link.inputValue(), serverLink);
+        await serverEditor.locator('button[type="submit"]').click();
+        await serverEditor.locator(".modal-success").waitFor();
+        assert.equal(serverCreates, 2);
+        await serverEditor.locator(".modal-close").click();
+        await serverEditor.waitFor({state: "hidden"});
+        await page.locator(".subscription-row").filter({hasText: "Local server"}).waitFor();
+        assert.equal(await page.locator(".subscription-row").filter({hasText: "Local server"}).count(), 1);
+      }
       const profiles = page.locator(".tls-profile-panel");
       await page.locator(".transport-groups").getByRole("button", {name: prepareLabels[locale], exact: true}).first().waitFor();
       const webSocket = page.locator(".transport-card").filter({has: page.getByRole("heading", {name: /WebSocket/i})});

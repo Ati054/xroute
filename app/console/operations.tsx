@@ -1,6 +1,7 @@
 "use client";
 
 import { operationLabel, operationOutcomeTone } from "../operation-labels";
+import { subscriptionAuditDetail } from "../subscription-diagnostics";
 import { projectRootFromContainer } from "../storage-root";
 
 import { JsonObject, createRecoveryBackup, discoverRouterOs, downloadRecoveryBackup, getLifecycleStatus, getRecoveryBackups, getSystemLogs, getUninstallPreview, getXrayLogs, importRouterOsExport, isUncertainOperationError, preflightContainerImageUpload, restoreRecoveryBackup, runDiagnostics, runDraftOperation, saveCurrentDraft, scheduleFullUninstall, scheduleImageUpdate, uploadContainerImage, uploadRecoveryBackup } from "../api-client";
@@ -1030,6 +1031,7 @@ export function Operations({
             <tbody>
               {auditRows.map((event, index) => {
                 const details = asObject(event.details);
+                const subscription = subscriptionAuditDetail(event, locale);
                 const revision =
                   shortRevision(details.revision ?? details.draft_revision) ||
                   shortRevision(overview?.draft_revision) ||
@@ -1044,6 +1046,7 @@ export function Operations({
                       <StatusPill tone={operationOutcomeTone(event.outcome)}>
                         {operationLabel(event.outcome, tr)}
                       </StatusPill>
+                      {subscription && <div><small>{subscription}</small></div>}
                     </td>
                     <td><code>{asText(event.request_id, "—")}</code></td>
                   </tr>
